@@ -227,8 +227,7 @@ pub const APPS: &[App] = &[
         }),
         revoke: Some(&["logout", "{account}", "--yes"]),
         rotates: true,
-        // 0 ok, 1 usage, 2 auth, 3 network (written back if changed), 4 store: the store
-        // could not be read or a refreshed token could not be saved, so never written back.
+        // 4: apl's own store failed (a refreshed token may be half-saved): never written back
         no_write_back_exit_codes: &[4],
         required_env: &["APL_MASTER_KEY"],
         configure: Configure::Files,

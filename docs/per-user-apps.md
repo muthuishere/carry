@@ -91,10 +91,10 @@ Compiled into the binary (`src/catalog.rs`). For each app it records:
 
 Two per-app rules beyond paths:
 
-- **No write-back on some exit codes.** apl's stateless mode exits 0 ok, 1 usage, 2 auth,
-  3 network, 4 store (it could not read its store, or could not save a refreshed token). After
-  exit 4 what it left on disk is not trustworthy, so carry never writes that run back; after any
-  other exit it writes back if the dir changed (exit 3 included: the refreshed token was saved).
+- **No write-back on some exit codes.** apl exits 4 when its own store failed (it could not
+  read it, or could not save a refreshed token). What it left on disk is then not trustworthy,
+  so carry never writes that run back. After any other exit code carry writes back if the dir
+  changed, failures included: a run can refresh and save a token and still fail later.
 - **Required env.** apl refuses to start without `APL_MASTER_KEY`, so `app configure` refuses
   (`usage`) unless the `--stdin` JSON carries it in `env`.
 
@@ -176,9 +176,12 @@ choose the binary that receives a user's credentials.
 ### carry killed mid-run
 
 Each run holds an exclusive `flock` on `<dir>/.owner` for its whole life; the kernel drops it
-when the process dies, however it dies. Every command that opens an exec dir (exec, status, an rm that revokes) first sweeps the exec base:
-a `carry-exec-*` dir whose lock it can take has no live owner and is wiped, never written back.
-(A dir with no lock file yet is skipped for 60 s; it is being created.) A lock, unlike a pid
+when the process dies, however it dies. The dir is created and locked under a staging name
+(`.carry-new-*`) and only then renamed to `carry-exec-*`, so no exec dir is ever visible
+unlocked. Every per-user command (`user`, `app`, `exec`) starts by sweeping the exec base: an
+exec dir whose lock it can take, or that has no lock file, has no live owner and is wiped, never
+written back. A staging dir without a lock file is left alone for 60 s (it is being created);
+a lock file that cannot be opened for any other reason leaves the dir alone. A lock, unlike a pid
 check, is right across pid namespaces and when every run is pid 1. Limits: `flock` on a network
 filesystem is not reliable, so the exec base should be local (tmpfs); the sweep runs only when
 carry next runs on that machine (a container's `/dev/shm` goes with the container anyway).
@@ -214,10 +217,14 @@ Holding the leases means no write-back lands during the delete; deleting the key
 write-back that starts after it finds the user gone and writes nothing.
 
 Both delete every object version and delete marker under the prefix (S3 ListObjectVersions, then
-DeleteObject with each versionId), so "no object remains" holds on a versioned bucket too. This
-needs `s3:ListBucketVersions` and `s3:DeleteObjectVersion`; without them rm deletes the current
-objects and then fails `refused`, saying older versions may remain. A store with no versions API
-(`NotImplemented`) is treated as having none. A versioned bucket with Object Lock cannot be
+DeleteObject with each versionId), so "no object remains" holds on a versioned bucket too. Order:
+current objects except the held leases; then every version except the leases', still under the
+leases; then each lease (stop renewing, delete it, delete its old versions, keeping a live one a
+new writer may hold by then). A write-back that loses the race cleans its own lease and lease
+history the same way. This needs `s3:ListBucketVersions` and `s3:DeleteObjectVersion`. Without
+the first, rm asks `GetBucketVersioning`: a bucket never versioned is fine; otherwise rm deletes
+the current objects and fails `refused`, saying older versions may remain. A store with no
+versions API (`NotImplemented`) is treated as having none. A versioned bucket with Object Lock cannot be
 purged by anyone before retention ends; do not use one for credentials.
 
 ## Login browser seam (next step, not built)
@@ -234,17 +241,15 @@ or `error`:
 ```
 
 A per-app adapter turns the tool's output into `link` events. For example, gh prints a one-time
-code and a URL; apl prints its sign-in URL on stderr (a `--json` form is planned). The browser
+code and a URL; apl prints its sign-in URL. The browser
 (xbrowser) consumes the `link` events, and carry writes back on success. Tests will use a fake
 OAuth provider with device flow and loopback/PKCE (xbrowser's suite has one to reuse), and fake
 CLIs.
 
-When carry drives xbrowser itself, it follows xbrowser's JSON contract (v1):
+When carry drives xbrowser itself, it follows xbrowser's versioned JSON contract: one event
+per line, a `link` event carrying the URL, and exactly one terminal line, which carry maps to
+`done` or `error`.
 
-- `xbrowser run --json` prints event lines `started`, `browser_open`, `link {url, expires_at}`,
-  `request_blocked`, `browser_closed`, `error`, then exactly one terminal line: `done`, or
-  `closed {reason, code, signal}`. Exit codes: 0, the child's own code, 124 timeout, 125 internal
-  or max-sessions, 126/127, 128+n.
 - carry passes `--allow-domains` with the app's login domains (a catalog field to add) and
   `--max-sessions` per container.
 - xbrowser exits when its parent dies (`PR_SET_PDEATHSIG` plus a getppid poll). carry spawns it

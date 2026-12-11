@@ -317,21 +317,30 @@ async fn purge(
             n += 1;
         }
     }
+    let left = store.list("").await?.len();
+    if left > keep.len() {
+        return Err(CarryError::Conflict(format!(
+            "{} objects reappeared during delete (a concurrent writer?)",
+            left - keep.len()
+        )));
+    }
+    // On a versioned bucket a delete only adds a delete marker: remove every old version
+    // too, while the leases are still held, so nobody writes meanwhile.
+    let lease_keys: Vec<String> = keep.into_iter().collect();
+    n += store
+        .purge_versions_in("", &lease_keys, false)
+        .await?
+        .unwrap_or(0);
+    // Last, the leases: stop renewing, delete each, then its old versions. A writer that
+    // takes the lease right after keeps its live version.
     for (g, k) in leases {
         g.abandon().await;
         if store.exists(&k).await? {
             store.delete(&k).await?;
             n += 1;
         }
+        n += store.purge_versions_in(&k, &[], true).await?.unwrap_or(0);
     }
-    let left = store.list("").await?.len();
-    if left != 0 {
-        return Err(CarryError::Conflict(format!(
-            "{left} objects reappeared during delete (a concurrent writer?)"
-        )));
-    }
-    // On a versioned bucket a delete only adds a delete marker: remove every version too.
-    n += store.purge_versions().await?.unwrap_or(0);
     Ok(n)
 }
 
@@ -547,7 +556,8 @@ impl LeaseGuard {
                 let key = format!("refs/{}/lease", a.state);
                 self.abandon().await;
                 let _ = store.delete(&key).await;
-                let _ = store.purge_versions().await;
+                // only this key's versions: a configure may own the account by now
+                let _ = store.purge_versions_in(&key, &[], true).await;
             }
             false => self.release().await,
         }
@@ -962,10 +972,16 @@ fn mkdir_private(p: &Path) -> std::io::Result<()> {
 }
 
 const EXEC_PREFIX: &str = "carry-exec-";
+const STAGING_PREFIX: &str = ".carry-new-";
 const OWNER_LOCK: &str = ".owner";
-/// A dir with no lock file yet is either being created right now or was left by a carry
-/// killed between mkdir and lock; only the second is ever this old.
+/// A staging dir with no lock file yet is either being created right now or was left by a
+/// carry killed between mkdir and lock; only the second is ever this old.
 const UNLOCKED_GRACE: Duration = Duration::from_secs(60);
+
+/// Sweep the exec base at the start of every per-user command.
+pub fn sweep_on_start() {
+    sweep_stale(&exec_base());
+}
 
 /// Wipe exec dirs left by a carry that died (SIGKILL, OOM, power loss) before it could wipe
 /// them. Each run holds an exclusive flock on <dir>/.owner for its whole life; the kernel
@@ -980,7 +996,10 @@ pub fn sweep_stale(base: &Path) -> usize {
     let mut n = 0;
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if !name.starts_with(EXEC_PREFIX) || !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        let staging = name.starts_with(STAGING_PREFIX);
+        if !(staging || name.starts_with(EXEC_PREFIX))
+            || !e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+        {
             continue;
         }
         // Taking the lock succeeds only if its owner is gone; it is held while wiping.
@@ -989,7 +1008,9 @@ pub fn sweep_stale(base: &Path) -> usize {
                 Ok(l) => Some(l),
                 Err(_) => continue, // a live run
             },
-            Err(_) => {
+            // an exec dir always has its lock file (renamed into place after locking)
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !staging => None,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let old = e
                     .metadata()
                     .and_then(|m| m.modified())
@@ -1001,6 +1022,7 @@ pub fn sweep_stale(base: &Path) -> usize {
                 }
                 None
             }
+            Err(_) => continue, // cannot tell: leave it
         };
         if std::fs::remove_dir_all(e.path()).is_ok() {
             eprintln!("carry: wiped stale exec dir {name} (its carry is gone; not written back)");
@@ -1020,31 +1042,35 @@ impl ExecDir {
         mkdir_private(&base).map_err(|e| {
             CarryError::Internal(anyhow::anyhow!("exec dir {}: {e}", base.display()))
         })?;
-        sweep_stale(&base);
-        let root = base.join(format!(
-            "{EXEC_PREFIX}{}-{}",
+        let name = format!(
+            "{}-{}",
             std::process::id(),
             hex::encode(rand::random::<[u8; 12]>())
-        ));
+        );
+        // Created and locked under a staging name, then renamed: a sweeper never sees an
+        // exec dir whose lock is not yet held.
+        let staging = base.join(format!("{STAGING_PREFIX}{name}"));
+        let root = base.join(format!("{EXEC_PREFIX}{name}"));
         std::fs::DirBuilder::new()
             .mode(0o700)
-            .create(&root)
+            .create(&staging)
             .map_err(|e| {
-                CarryError::Internal(anyhow::anyhow!("exec dir {}: {e}", root.display()))
+                CarryError::Internal(anyhow::anyhow!("exec dir {}: {e}", staging.display()))
             })?;
         let owner = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(root.join(OWNER_LOCK))
+            .open(staging.join(OWNER_LOCK))
             .and_then(|f| {
                 nix::fcntl::Flock::lock(f, nix::fcntl::FlockArg::LockExclusiveNonblock)
                     .map_err(|(_, e)| std::io::Error::from(e))
-            });
+            })
+            .and_then(|o| std::fs::rename(&staging, &root).map(|_| o));
         let owner = match owner {
             Ok(o) => o,
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&root);
+                let _ = std::fs::remove_dir_all(&staging);
                 return Err(CarryError::Internal(anyhow::anyhow!("exec dir lock: {e}")));
             }
         };
@@ -1789,8 +1815,9 @@ mod tests {
         assert!(DataKey::unwrap_any(&cfg.wrapped_keys, &MasterKey::generate()).is_err());
     }
 
-    /// Stale exec dirs: a dir whose owner lock is free is wiped; a locked one, a fresh
-    /// one without a lock yet, and anything not named like an exec dir are kept.
+    /// Stale exec dirs: a dir whose owner lock is free, or an exec dir with no lock file,
+    /// is wiped; a locked one, a fresh staging dir without a lock yet, and anything not
+    /// named like an exec dir are kept.
     #[test]
     fn sweep_wipes_only_dirs_without_a_live_owner() {
         use nix::fcntl::{Flock, FlockArg};
@@ -1800,10 +1827,11 @@ mod tests {
             base.join(format!("{EXEC_PREFIX}1-bb")),
         );
         let (fresh, other) = (
-            base.join(format!("{EXEC_PREFIX}1-cc")),
+            base.join(format!("{STAGING_PREFIX}1-cc")),
             base.join("not-carry"),
         );
-        for d in [&live, &dead, &fresh, &other] {
+        let unlocked = base.join(format!("{EXEC_PREFIX}1-dd"));
+        for d in [&live, &dead, &fresh, &other, &unlocked] {
             std::fs::create_dir_all(d.join("cfg")).unwrap();
             std::fs::write(d.join("cfg/token"), "fake-token").unwrap();
         }
@@ -1814,8 +1842,9 @@ mod tests {
             FlockArg::LockExclusiveNonblock,
         )
         .unwrap();
-        assert_eq!(sweep_stale(&base), 1);
-        assert!(live.exists() && fresh.exists() && other.exists() && !dead.exists());
+        assert_eq!(sweep_stale(&base), 2);
+        assert!(live.exists() && fresh.exists() && other.exists());
+        assert!(!dead.exists() && !unlocked.exists());
         // a real ExecDir is locked while it lives, and gone after
         let d = ExecDir::new_in(base.clone()).unwrap();
         assert_eq!(sweep_stale(&base), 0);

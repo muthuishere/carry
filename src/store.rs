@@ -209,53 +209,91 @@ impl Store {
     }
 
     /// Delete every object version and delete marker under this store's prefix
-    /// (ListObjectVersions + DeleteObject?versionId). On an unversioned bucket this finds
-    /// nothing once the current objects are gone. Returns None for non-S3 stores.
+    /// (ListObjectVersions + DeleteObject?versionId). This removes current objects too, so
+    /// call it only on a prefix nobody may write meanwhile. Returns None for non-S3 stores
+    /// and for stores without the versions API.
     pub async fn purge_versions(&self) -> Result<Option<usize>> {
+        self.purge_versions_in("", &[], false).await
+    }
+
+    /// Version purge under `<prefix>/<sub>` (`sub` may name a single key). Every version of
+    /// a key in `exclude` is kept. With `keep_live`, a key's live version (latest and not a
+    /// delete marker) is kept: used for a lease key that another writer may have just taken.
+    pub async fn purge_versions_in(
+        &self,
+        sub: &str,
+        exclude: &[String],
+        keep_live: bool,
+    ) -> Result<Option<usize>> {
         let Some(raw) = &self.raw else {
             return Ok(None);
         };
-        let prefix = if self.prefix.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", self.prefix)
-        };
+        if self.prefix.trim_matches('/').is_empty() {
+            return Err(CarryError::Internal(anyhow::anyhow!(
+                "refusing to purge object versions of a whole bucket"
+            )));
+        }
+        let root = format!("{}/", self.prefix);
+        let list_prefix = format!("{root}{sub}");
         let mut n = 0;
-        // Deleting while paging moves the markers; restart from the top until empty.
-        for _ in 0..1000 {
-            let body = raw
-                .send(
-                    reqwest::Method::GET,
-                    &format!("{}?prefix={}&versions=", raw.base, enc(&prefix)),
-                )
-                .await;
-            let body = match body {
-                // a store without the versions API keeps no old versions to delete
-                Err(e) if n == 0 && e.to_string().contains("NotImplemented") => return Ok(None),
-                other => other,
+        // Passes until one deletes nothing; within a pass, follow the listing's markers.
+        for _ in 0..50 {
+            let mut deleted = 0;
+            let mut marker = String::new();
+            loop {
+                let url = format!(
+                    "{}?prefix={}&versions={marker}",
+                    raw.base,
+                    enc(&list_prefix)
+                );
+                let body = match raw.send(reqwest::Method::GET, &url).await {
+                    Ok(b) => b,
+                    // a store without the versions API keeps no old versions to delete
+                    Err(e) if e.to_string().contains("NotImplemented") => return Ok(None),
+                    Err(CarryError::Refused(m)) => {
+                        // no s3:ListBucketVersions: fine if the bucket was never versioned
+                        let st = raw
+                            .send(reqwest::Method::GET, &format!("{}?versioning=", raw.base))
+                            .await
+                            .ok()
+                            .map(|b| xml_tag(&b, "Status").unwrap_or_default());
+                        if st.as_deref() == Some("") {
+                            return Ok(None);
+                        }
+                        return Err(CarryError::Refused(format!(
+                            "cannot list object versions ({m}); current objects are deleted, \
+                             older versions may remain on a versioned bucket"
+                        )));
+                    }
+                    Err(e) => return Err(e),
+                };
+                for v in parse_versions(&body) {
+                    let Some(rel) = v.key.strip_prefix(&root) else {
+                        continue; // never outside our prefix
+                    };
+                    if exclude.iter().any(|x| x == rel) || (keep_live && v.latest && !v.marker) {
+                        continue;
+                    }
+                    raw.send(
+                        reqwest::Method::DELETE,
+                        &format!("{}/{}?versionId={}", raw.base, enc_path(&v.key), enc(&v.id)),
+                    )
+                    .await?;
+                    deleted += 1;
+                }
+                if xml_tag(&body, "IsTruncated").as_deref() != Some("true") {
+                    break;
+                }
+                marker = format!(
+                    "&key-marker={}&version-id-marker={}",
+                    enc(&xml_tag(&body, "NextKeyMarker").unwrap_or_default()),
+                    enc(&xml_tag(&body, "NextVersionIdMarker").unwrap_or_default())
+                );
             }
-            .map_err(|e| match e {
-                CarryError::Refused(m) => CarryError::Refused(format!(
-                    "cannot list object versions ({m}); current objects are deleted, \
-                         older versions may remain on a versioned bucket"
-                )),
-                other => other,
-            })?;
-            let found = parse_versions(&body);
-            if found.is_empty() {
+            if deleted == 0 {
                 return Ok(Some(n));
             }
-            for (key, vid) in found {
-                if !key.starts_with(&prefix) {
-                    continue; // never outside our prefix
-                }
-                raw.send(
-                    reqwest::Method::DELETE,
-                    &format!("{}/{}?versionId={}", raw.base, enc_path(&key), enc(&vid)),
-                )
-                .await?;
-                n += 1;
-            }
+            n += deleted;
         }
         Err(CarryError::Conflict(
             "object versions keep appearing (a concurrent writer?)".into(),
@@ -495,8 +533,15 @@ fn xml_tag(s: &str, tag: &str) -> Option<String> {
     )
 }
 
-/// (key, versionId) of every <Version> and <DeleteMarker> in a ListVersionsResult page.
-fn parse_versions(xml: &str) -> Vec<(String, String)> {
+struct ObjVersion {
+    key: String,
+    id: String,
+    latest: bool,
+    marker: bool,
+}
+
+/// Every <Version> and <DeleteMarker> in a ListVersionsResult page.
+fn parse_versions(xml: &str) -> Vec<ObjVersion> {
     let mut out = Vec::new();
     for tag in ["Version", "DeleteMarker"] {
         let open = format!("<{tag}>");
@@ -506,8 +551,13 @@ fn parse_versions(xml: &str) -> Vec<(String, String)> {
             let after = &rest[i + open.len()..];
             let Some(j) = after.find(&close) else { break };
             let item = &after[..j];
-            if let (Some(k), Some(v)) = (xml_tag(item, "Key"), xml_tag(item, "VersionId")) {
-                out.push((k, v));
+            if let (Some(key), Some(id)) = (xml_tag(item, "Key"), xml_tag(item, "VersionId")) {
+                out.push(ObjVersion {
+                    key,
+                    id,
+                    latest: xml_tag(item, "IsLatest").as_deref() == Some("true"),
+                    marker: tag == "DeleteMarker",
+                });
             }
             rest = &after[j + close.len()..];
         }

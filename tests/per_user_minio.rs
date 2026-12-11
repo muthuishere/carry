@@ -89,8 +89,8 @@ echo "fake az: unknown command $*" >&2; exit 64
 
 /// Fake apl in its stateless mode: refuses to start without APL_STATELESS=1, an
 /// APL_MASTER_KEY and absolute XDG dirs; keeps a rotating refresh token in
-/// $XDG_DATA_HOME/apl/token. Exit codes as apl's: 0 ok, 1 usage, 2 auth, 3 network,
-/// 4 store (could not read the store or save a refreshed token).
+/// $XDG_DATA_HOME/apl/token. `netfail` saves a refreshed token then fails (exit 3);
+/// `storefail` cannot save it (exit 4, the code carry must not write back).
 const FAKE_APL: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 if [ "$APL_STATELESS" != "1" ] || [ -z "$APL_MASTER_KEY" ]; then
@@ -1484,9 +1484,26 @@ fn t13_apl_stateless_overlapping_execs_and_exit_codes() {
 #[test]
 fn t14_rm_racing_a_write_back_leaves_nothing() {
     let Some(h) = H::new("t14") else { return };
+    rm_races(&h, false);
+}
+
+/// The same races on a versioned bucket: no object version or delete marker is left
+/// either, and the late writer's lease leaves no history behind.
+#[test]
+fn t18_rm_races_on_a_versioned_bucket_leave_no_version() {
+    let Some(h) = H::versioned("t18") else { return };
+    rm_races(&h, true);
+    h.wipe_versions();
+}
+
+fn rm_races(h: &H, versioned: bool) {
     let (url, _prov) = start_provider("fake-rt-0");
     std::fs::write(h.path("oauth_url"), &url).unwrap();
-    let h = &h;
+    let no_versions = |sub: &str| {
+        if versioned {
+            assert_eq!(h.versions(sub), Vec::<(String, String)>::new(), "{sub}");
+        }
+    };
     let race = |user: &str, app: &str, tool: &[&str], rm: &[&str]| -> (Value, Value) {
         let mut ex = vec!["--json", "exec", user, app, "--"];
         ex.extend_from_slice(tool);
@@ -1513,6 +1530,7 @@ fn t14_rm_racing_a_write_back_leaves_nothing() {
     assert_eq!(ex["ok"], false, "{ex}");
     assert_eq!(ex["error"]["code"], "not_found", "{ex}");
     assert_eq!(h.raw_keys("users/alice"), none);
+    no_versions("users/alice/");
     // user rm vs a rotating exec: rm waits for the exec's lease, then deletes everything
     h.ok(&["user", "create", "bob"], None);
     h.configure(
@@ -1524,6 +1542,7 @@ fn t14_rm_racing_a_write_back_leaves_nothing() {
     assert_eq!(ex["result"]["written_back"], true, "{ex}");
     assert_eq!(rm["ok"], true, "{rm}");
     assert_eq!(h.raw_keys("users/bob"), none);
+    no_versions("users/bob/");
     // app rm vs a non-rotating exec: the late write-back finds the account gone
     h.ok(&["user", "create", "carol"], None);
     h.configure("carol", "gh", "fake-gh-token-t14c");
@@ -1537,6 +1556,7 @@ fn t14_rm_racing_a_write_back_leaves_nothing() {
     assert_eq!(rm["ok"], true, "{rm}");
     assert_eq!(ex["error"]["code"], "not_found", "{ex}");
     assert_eq!(h.raw_keys("users/carol/apps/gh/default"), none);
+    no_versions("users/carol/apps/gh/default/");
     assert!(!h.raw_keys("users/carol/apps/gh/keep").is_empty());
     assert!(std::fs::read_dir(h.exec_dir()).unwrap().next().is_none());
 }

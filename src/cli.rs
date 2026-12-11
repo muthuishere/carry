@@ -480,6 +480,12 @@ async fn dispatch(cli: Cli) -> Result<Outcome> {
         return Err(CarryError::ReadOnly(s.profile.clone().unwrap_or_default()));
     }
 
+    if matches!(
+        cli.cmd,
+        Command::User(_) | Command::App(_) | Command::Exec { .. }
+    ) {
+        crate::users::sweep_on_start();
+    }
     let v = match cli.cmd {
         Command::Init => adapter::init(&s).await?,
         Command::Doctor => adapter::doctor(&s).await?,
