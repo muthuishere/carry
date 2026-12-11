@@ -1918,10 +1918,10 @@ fn t19_run_timeout_terms_then_kills_and_never_writes_back_a_killed_tool() {
         line(w["stdout"].as_str().unwrap(), "token"),
         "fake-saved-on-term"
     );
-    // 3. without --json the exit code is 124, like timeout(1)
+    // 3. without --json the exit code is 124, like timeout(1); the flag after the positionals
     let o = run_watched(
         &h,
-        &["exec", "--run-timeout", "1s", "alice", "gh", "--", "termok"],
+        &["exec", "alice", "gh", "--run-timeout", "1s", "--", "termok"],
         30,
         &pidf,
     );
@@ -1975,9 +1975,7 @@ fn xb_mode(h: &H, mode: &str) {
 fn account_keys(h: &H, user: &str, app: &str, account: &str) -> Vec<String> {
     h.raw_keys("")
         .into_iter()
-        .filter(|k| {
-            k.contains(&format!("users/{user}/")) && k.contains(&format!("{app}.{account}"))
-        })
+        .filter(|k| k.contains(&format!("users/{user}/apps/{app}/{account}/")))
         .collect()
 }
 
@@ -2037,6 +2035,8 @@ fn t20_login_streams_links_and_stores_the_account() {
         line(w["stdout"].as_str().unwrap(), "token"),
         "fake-login-token"
     );
+    // the helper t21/t22 rely on does see a stored account
+    assert!(!account_keys(&h, "alice", "gh", "work").is_empty());
     // no browser login for an app without login domains
     let (code, ecode) = h.err(
         &["app", "configure", "alice", "kubectl", "--login"],
@@ -2096,6 +2096,43 @@ fn t21_login_error_closed_or_empty_stores_nothing() {
             "{mode}"
         );
     }
+    // a login past its run timeout (flags after the positionals): the browser goes, nothing stays
+    xb_mode(&h, "hang");
+    let pidf = h.path("xb.pid");
+    let _ = std::fs::remove_file(&pidf);
+    let t = std::time::Instant::now();
+    let o = h.run(
+        &[
+            "--json",
+            "app",
+            "configure",
+            "alice",
+            "gh",
+            "--login",
+            "--run-timeout",
+            "2s",
+        ],
+        None,
+        &[],
+    );
+    let v = last_envelope(&o);
+    assert_eq!(v["error"]["code"], "refused", "{v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("timeout"),
+        "{v}"
+    );
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(14),
+        "{:?}",
+        t.elapsed()
+    );
+    let xb: i32 = std::fs::read_to_string(&pidf)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!alive(xb), "the login browser outlived the run timeout");
+    assert!(account_keys(&h, "alice", "gh", "default").is_empty());
 }
 
 // ---------- 22 ----------

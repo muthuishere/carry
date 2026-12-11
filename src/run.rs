@@ -129,6 +129,8 @@ fn report_prefetch(res: &[(String, std::result::Result<(), String>)]) {
 pub const STRIPPED_ENV: &[&str] = &[
     "CARRY_KEY",
     "CARRY_KEY_FILE",
+    "CARRY_ESCROW_KEY",
+    "CARRY_ESCROW_KEY_FILE",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_ACCESS_KEY_ID",
     "AWS_SESSION_TOKEN",

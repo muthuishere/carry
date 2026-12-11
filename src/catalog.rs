@@ -217,12 +217,9 @@ pub const APPS: &[App] = &[
         no_write_back_exit_codes: &[],
         required_env: &[],
         run_timeout_secs: None,
-        // gcloud --no-launch-browser wants the code pasted back on stdin: not driven by carry yet
-        login_domains: &[
-            "accounts.google.com",
-            "*.gstatic.com",
-            "*.googleusercontent.com",
-        ],
+        // gcloud --no-launch-browser wants the code pasted back on stdin, which carry does not
+        // drive yet: no browser login until it does
+        login_domains: &[],
         configure: Configure::Files,
     },
     App {

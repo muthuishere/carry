@@ -66,14 +66,17 @@ included" and "deleting the state destroys the key" by construction. One state p
   HKDF-SHA256 over the shared secret with both public keys in the info, then XChaCha20-Poly1305
   with the user id as associated data. It needs no escrow private key.
 - The escrow private key alone (`CARRY_ESCROW_KEY` / `CARRY_ESCROW_KEY_FILE`, no `CARRY_KEY`) opens
-  a user, read-only: carry refuses writes without a master key. Master keys never open seals, so
+  a user, read-only: carry refuses writes without a master key, which includes `exec` and
+  `app status`. So escrow access can list a user's accounts but not run or export them yet. Master keys never open seals, so
   a second master key wrapped in the repo config opens the repo but not users created under
   another master key. A read-only profile is a command restriction, not a key boundary: a profile
   holding the creator's master key still opens that user's data.
 - The repo config is not otherwise authenticated, and anyone with bucket write could add a
   recipient and read every later user. The list therefore carries a MAC under the repo data key
   (`escrow_mac`), and `user create` and `escrow add` refuse a list that fails it. Any holder of a
-  master key that opens the repo can still add a recipient.
+  master key that opens the repo can still add a recipient. An empty list carries no MAC, so a
+  bucket writer can remove every recipient (or put back an older list with its MAC): users
+  created afterwards get no seal or the old set. Nothing is read that way, but escrow is lost.
 - A user created before a recipient was added has no seal for it; there is no rekey. A
   second-round record's seal under the repo key is ignored.
 - Per-user commands refuse an unencrypted repo.
@@ -161,13 +164,14 @@ aws 2.43.7, az 2.94.1, gcloud 595.0.0, kubectl v1.37.4.
 |---|---|---|
 | gh | yes | no |
 | aws | yes (both files) | no |
-| az | yes | yes: `az version` looked up `azcliprod.blob.core.windows.net` (its version check) |
-| gcloud | yes | yes: `gcloud version` looked up `metadata.google.internal` (its GCE probe, cached in `gce`) |
+| az | yes | yes: `az version` looked up `azcliprod.blob.core.windows.net` |
+| gcloud | yes | yes: `gcloud version` looked up `metadata.google.internal` |
 | kubectl | yes | no |
 
-Both attempts failed at DNS, and both commands still succeeded and read the carried config. The
-macOS runs above had network access, so these calls went out there. Reproduce with
-`scripts/catalog-check-netblocked.sh`.
+Both lookups failed (NXDOMAIN), and both commands still succeeded and read the carried config.
+No CLI made any other outbound attempt. The macOS runs above had network access; what these
+lookups did there was not observed. The real-CLI runs through `carry exec` were not repeated
+network-blocked. Reproduce with `scripts/catalog-check-netblocked.sh`.
 
 The signed override state in the bucket is not implemented. The proposed form is
 `catalog/override.json`, signed with the tool publisher key and verified against
@@ -197,7 +201,8 @@ choose the binary that receives a user's credentials.
    goes too. An interactive run stays in carry's group (a background group cannot read the
    terminal), and only the tool is signalled. A tool that exits within the grace period goes
    through steps 5 to 7 as usual. A tool that had to be SIGKILLed is never written back, and its
-   dir is wiped. The lease is released either way. `--json` reports `timed_out` and `killed`;
+   dir is wiped. The lease is released either way. `app status` reports a health check that ran
+  past its run timeout as `unknown`. `--json` reports `timed_out` and `killed`;
    without `--json` the exit code is 124, as with timeout(1). carry ends the wait on the tool's
    exit, not its pipes: output that a grandchild keeps open is cut 2 s after the tool exits.
    carry waits without reaping first and sends no signal once the tool is reaped, so a reused

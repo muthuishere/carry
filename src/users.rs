@@ -2007,6 +2007,10 @@ async fn status_of(s: &Settings, a: &Account) -> Result<Value> {
     };
     let args = catalog::render(h.args, &a.name);
     match run_sandbox(s, a, &args, true, true, None, run_timeout_for(a.app, None)).await {
+        Ok(o) if o.timed_out => Ok(with(
+            "unknown",
+            Some("health check ran past its run timeout".into()),
+        )),
         Ok(o) => Ok(with(classify(&h, o.exit_code, &o.stdout, &o.stderr), None)),
         Err(CarryError::NotFound(m)) if m.contains("not configured") => {
             Ok(with("needs_login", None))
