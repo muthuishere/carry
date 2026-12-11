@@ -1,3 +1,4 @@
+mod catalog;
 mod cli;
 mod crypto;
 mod ctx;
@@ -10,6 +11,7 @@ mod run;
 mod settings;
 mod store;
 mod tools;
+mod users;
 
 fn main() {
     // Invoked through a tool symlink (busybox-style): dispatch to the launcher.

@@ -129,6 +129,8 @@ fn report_prefetch(res: &[(String, std::result::Result<(), String>)]) {
 pub const STRIPPED_ENV: &[&str] = &[
     "CARRY_KEY",
     "CARRY_KEY_FILE",
+    "CARRY_ESCROW_KEY",
+    "CARRY_ESCROW_KEY_FILE",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_ACCESS_KEY_ID",
     "AWS_SESSION_TOKEN",
@@ -222,14 +224,14 @@ fn exec(cmd: &[String]) -> i32 {
     127
 }
 
-fn exit_code(st: std::process::ExitStatus) -> i32 {
+pub(crate) fn exit_code(st: std::process::ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
     st.code()
         .or_else(|| st.signal().map(|s| 128 + s))
         .unwrap_or(1)
 }
 
-async fn forward_signals(pid: Pid) {
+pub(crate) async fn forward_signals(pid: Pid) {
     let kinds = [
         (SignalKind::terminate(), Signal::SIGTERM),
         (SignalKind::interrupt(), Signal::SIGINT),

@@ -24,6 +24,44 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
+  # MinIO-backed tests (per-user apps, tool store, repo). Without CARRY_TEST_ENDPOINT
+  # these tests print "skipping" and pass, so the rust job above does not exercise them.
+  minio:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start MinIO (throwaway, local-only credentials)
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=carry-ci -e MINIO_ROOT_PASSWORD=carry-ci-local-only \
+            chainguard/minio:latest server /data
+          s3() { curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" \
+            --user "carry-ci:carry-ci-local-only" "$@" || true; }
+          for i in $(seq 1 60); do
+            case "$(s3 -X PUT http://127.0.0.1:9000/carry-test)" in 200|409) break;; esac
+            sleep 1
+          done
+          # a second bucket with versioning on, for the "rm deletes every version" test
+          s3 -X PUT http://127.0.0.1:9000/carry-test-versioned
+          code=$(s3 -X PUT --data '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>' \
+            "http://127.0.0.1:9000/carry-test-versioned?versioning")
+          [ "$code" = 200 ] || { echo "MinIO did not come up (versioning: $code)"; exit 1; }
+          echo "buckets ready"
+      - name: cargo test (MinIO, exec dirs on /dev/shm)
+        env:
+          CARRY_TEST_ENDPOINT: http://127.0.0.1:9000
+          CARRY_TEST_ACCESS_KEY: carry-ci
+          CARRY_TEST_SECRET_KEY: carry-ci-local-only
+          CARRY_TEST_VERSIONED_BUCKET: carry-test-versioned
+          CARRY_TEST_EXEC_BASE: /dev/shm
+        # every per-user test must really run here: a skip fails the job
+        run: |
+          set -o pipefail
+          cargo test --locked -- --nocapture 2>&1 | tee test.log
+          if grep -n '^skipping:' test.log; then echo "a test skipped"; exit 1; fi
+
   image:
     runs-on: ubuntu-latest
     steps:

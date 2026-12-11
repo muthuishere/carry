@@ -140,6 +140,93 @@ impl DataKey {
             .map_err(|_| CarryError::Invalid("bad data key length".into()))?;
         Ok(Self::from_raw(arr))
     }
+    /// Wrap bound to a context string (e.g. a user id) through the AEAD associated data,
+    /// so a wrapped key copied to another user's record does not open there.
+    pub fn wrap_bound(&self, mk: &MasterKey, bind: &str) -> WrappedKey {
+        let sealed = seal_raw(&mk.cipher(), &self.key, &bound_aad(bind));
+        WrappedKey {
+            kid: mk.key_id(),
+            data: B64.encode(sealed),
+        }
+    }
+    /// Unwrap a key written by `wrap_bound` for the same `bind`.
+    pub fn unwrap_bound(ws: &[WrappedKey], mk: &MasterKey, bind: &str) -> Result<Self> {
+        let w = ws.iter().find(|w| w.kid == mk.key_id()).ok_or_else(|| {
+            CarryError::BadKey("master key does not match this key record".into())
+        })?;
+        let raw = B64
+            .decode(&w.data)
+            .map_err(|_| CarryError::Invalid("wrapped key not base64".into()))?;
+        let pt = open_raw(&mk.cipher(), &raw, &bound_aad(bind)).map_err(|_| {
+            CarryError::BadKey(
+                "master key does not unwrap this key record (wrong key, or a record copied from elsewhere)"
+                    .into(),
+            )
+        })?;
+        let arr: [u8; 32] = pt
+            .try_into()
+            .map_err(|_| CarryError::Invalid("bad data key length".into()))?;
+        Ok(Self::from_raw(arr))
+    }
+    /// Seal this key to an escrow recipient's X25519 public key (sealed-box style: a fresh
+    /// ephemeral key per seal). The AEAD binds `bind` (the user id), and the key derivation
+    /// binds both public keys.
+    pub fn seal_to(&self, recipient: &[u8; 32], bind: &str) -> Result<EscrowSeal> {
+        let eph = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let epk = x25519_dalek::PublicKey::from(&eph);
+        let shared = eph.diffie_hellman(&x25519_dalek::PublicKey::from(*recipient));
+        if !shared.was_contributory() {
+            return Err(CarryError::Invalid(
+                "escrow public key is not usable".into(),
+            ));
+        }
+        let kek = escrow_kek(shared.as_bytes(), epk.as_bytes(), recipient);
+        let c = XChaCha20Poly1305::new((&kek).into());
+        Ok(EscrowSeal {
+            key_id: escrow_key_id(recipient),
+            epk: B64.encode(epk.as_bytes()),
+            data: B64.encode(seal_raw(&c, &self.key, &escrow_aad(bind))),
+        })
+    }
+    /// Open the seal meant for `sk`, for the same `bind`.
+    pub fn open_escrow(seals: &[EscrowSeal], sk: &EscrowSecret, bind: &str) -> Result<DataKey> {
+        let pk = sk.public();
+        let id = escrow_key_id(&pk);
+        let s = seals
+            .iter()
+            .find(|s| s.key_id == id)
+            .ok_or_else(|| CarryError::BadKey("no escrow seal for this escrow key".into()))?;
+        let epk: [u8; 32] = B64
+            .decode(&s.epk)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| CarryError::Invalid("escrow seal: bad ephemeral key".into()))?;
+        let shared = sk.0.diffie_hellman(&x25519_dalek::PublicKey::from(epk));
+        let kek = escrow_kek(shared.as_bytes(), &epk, &pk);
+        let raw = B64
+            .decode(&s.data)
+            .map_err(|_| CarryError::Invalid("escrow seal not base64".into()))?;
+        let pt = open_raw(
+            &XChaCha20Poly1305::new((&kek).into()),
+            &raw,
+            &escrow_aad(bind),
+        )
+        .map_err(|_| {
+            CarryError::BadKey("escrow key does not open this seal (another user's?)".into())
+        })?;
+        let arr: [u8; 32] = pt
+            .try_into()
+            .map_err(|_| CarryError::Invalid("bad data key length".into()))?;
+        Ok(Self::from_raw(arr))
+    }
+    /// Keyed MAC (blake3) under a subkey of this key, for `ctx`.
+    pub fn mac(&self, ctx: &str, data: &[u8]) -> String {
+        let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, &self.key);
+        let mut k = [0u8; 32];
+        hk.expand(ctx.as_bytes(), &mut k)
+            .expect("32 bytes is a valid hkdf length");
+        blake3::keyed_hash(&k, data).to_hex().to_string()
+    }
     /// Unwrap with whichever record matches `mk`.
     pub fn unwrap_any(ws: &[WrappedKey], mk: &MasterKey) -> Result<Self> {
         match ws.iter().find(|w| w.kid == mk.key_id()) {
@@ -152,6 +239,81 @@ impl DataKey {
     fn cipher(&self) -> XChaCha20Poly1305 {
         XChaCha20Poly1305::new((&self.key).into())
     }
+}
+
+fn escrow_aad(bind: &str) -> Vec<u8> {
+    let mut a = b"carry escrow user key v1\0".to_vec();
+    a.extend_from_slice(bind.as_bytes());
+    a
+}
+
+fn escrow_kek(shared: &[u8; 32], epk: &[u8; 32], rpk: &[u8; 32]) -> [u8; 32] {
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, shared);
+    let mut info = b"carry escrow seal v1".to_vec();
+    info.extend_from_slice(epk);
+    info.extend_from_slice(rpk);
+    let mut k = [0u8; 32];
+    hk.expand(&info, &mut k)
+        .expect("32 bytes is a valid hkdf length");
+    k
+}
+
+/// Short id of an escrow public key (hex of its blake3, 16 chars).
+pub fn escrow_key_id(pk: &[u8; 32]) -> String {
+    blake3::hash(pk).to_hex()[..16].to_string()
+}
+
+/// Parse a base64 X25519 public key.
+pub fn parse_escrow_public(s: &str) -> Result<[u8; 32]> {
+    B64.decode(s.trim())
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| CarryError::Usage("escrow public key must be base64 of 32 bytes".into()))
+}
+
+/// One user key sealed to one escrow recipient.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EscrowSeal {
+    pub key_id: String,
+    /// base64 ephemeral X25519 public key
+    pub epk: String,
+    /// base64(nonce || ciphertext)
+    pub data: String,
+}
+
+/// An escrow private key (X25519). Never printed.
+pub struct EscrowSecret(x25519_dalek::StaticSecret);
+
+impl std::fmt::Debug for EscrowSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EscrowSecret(<redacted>)")
+    }
+}
+
+impl EscrowSecret {
+    pub fn generate() -> Self {
+        Self(x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>()))
+    }
+    pub fn from_base64(s: &str) -> Result<Self> {
+        let b: [u8; 32] = B64
+            .decode(s.trim())
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| CarryError::BadKey("escrow key must be base64 of 32 bytes".into()))?;
+        Ok(Self(x25519_dalek::StaticSecret::from(b)))
+    }
+    pub fn to_base64(&self) -> String {
+        B64.encode(self.0.to_bytes())
+    }
+    pub fn public(&self) -> [u8; 32] {
+        *x25519_dalek::PublicKey::from(&self.0).as_bytes()
+    }
+}
+
+fn bound_aad(bind: &str) -> Vec<u8> {
+    let mut a = b"carry bound data key v1\0".to_vec();
+    a.extend_from_slice(bind.as_bytes());
+    a
 }
 
 fn seal_raw(c: &XChaCha20Poly1305, pt: &[u8], aad: &[u8]) -> Vec<u8> {

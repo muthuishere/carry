@@ -7,6 +7,7 @@ use crate::crypto::{Cipher, DataKey, MasterKey, WrappedKey};
 use crate::error::{CarryError, Result};
 use crate::model::{Head, Manifest, FORMAT_VERSION};
 use crate::store::Store;
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -24,6 +25,27 @@ pub struct RepoConfig {
     pub cipher: String,
     #[serde(default)]
     pub wrapped_keys: Vec<WrappedKey>,
+    /// Escrow recipients: X25519 public keys every new user key is sealed to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escrow: Vec<EscrowRecipient>,
+    /// MAC of `escrow` under the repo data key: the config is not otherwise authenticated,
+    /// and a bucket writer must not be able to add a recipient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow_mac: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EscrowRecipient {
+    pub key_id: String,
+    /// base64 X25519 public key
+    pub public_key: String,
+    pub added_at: DateTime<Utc>,
+}
+
+const ESCROW_MAC_CTX: &str = "carry escrow recipients v1";
+
+fn escrow_mac_of(dk: &DataKey, list: &[EscrowRecipient]) -> Result<String> {
+    Ok(dk.mac(ESCROW_MAC_CTX, &serde_json::to_vec(list).map_err(json_err)?))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,6 +132,8 @@ impl Repo {
                         encrypted: true,
                         cipher: "xchacha20poly1305+zstd".into(),
                         wrapped_keys: vec![dk.wrap(mk)],
+                        escrow: vec![],
+                        escrow_mac: None,
                     };
                     (cfg, Cipher::Encrypted(dk))
                 }
@@ -119,6 +143,8 @@ impl Repo {
                         encrypted: false,
                         cipher: "none+zstd".into(),
                         wrapped_keys: vec![],
+                        escrow: vec![],
+                        escrow_mac: None,
                     },
                     Cipher::None,
                 ),
@@ -187,6 +213,87 @@ impl Repo {
 
     pub fn is_encrypted(&self) -> bool {
         self.cipher.is_encrypted()
+    }
+
+    /// A repo view with an explicit cipher (per-user data key) over `store`.
+    pub fn with_cipher(store: Store, config: RepoConfig, cipher: Cipher) -> Repo {
+        Repo {
+            store,
+            config,
+            cipher,
+        }
+    }
+
+    /// The escrow recipients, checked against their MAC under the repo data key. A list
+    /// that fails the check is refused: never seal a user key to an unverified recipient.
+    pub fn verified_escrow(&self) -> Result<&[EscrowRecipient]> {
+        let list = &self.config.escrow;
+        if list.is_empty() {
+            return Ok(list);
+        }
+        let dk = self.data_key().ok_or_else(|| {
+            CarryError::BadKey("the escrow list can only be checked with a master key".into())
+        })?;
+        if self.config.escrow_mac.as_deref() != Some(escrow_mac_of(dk, list)?.as_str()) {
+            return Err(CarryError::Invalid(
+                "the repository's escrow list fails its check (edited without the master key?)"
+                    .into(),
+            ));
+        }
+        Ok(list)
+    }
+
+    /// Add an escrow recipient (compare-and-swap on the config). Ok(false) if present.
+    pub async fn add_escrow(&self, public_key: [u8; 32]) -> Result<bool> {
+        let dk = self
+            .data_key()
+            .ok_or_else(|| CarryError::Refused("escrow needs an encrypted repository".into()))?;
+        let key_id = crate::crypto::escrow_key_id(&public_key);
+        for _ in 0..5 {
+            let (raw, etag) = self
+                .store
+                .get_with_etag(CONFIG_KEY)
+                .await?
+                .ok_or_else(|| CarryError::NotFound("repository config".into()))?;
+            let mut cfg: RepoConfig = serde_json::from_slice(&raw).map_err(json_err)?;
+            let cur = Repo::with_cipher(self.store.clone(), cfg.clone(), self.cipher.clone());
+            cur.verified_escrow()?;
+            if cfg.escrow.iter().any(|r| r.key_id == key_id) {
+                return Ok(false);
+            }
+            cfg.escrow.push(EscrowRecipient {
+                key_id: key_id.clone(),
+                public_key: B64.encode(public_key),
+                added_at: Utc::now(),
+            });
+            cfg.escrow_mac = Some(escrow_mac_of(dk, &cfg.escrow)?);
+            let body = Bytes::from(serde_json::to_vec_pretty(&cfg).map_err(json_err)?);
+            match self.store.put_if_match(CONFIG_KEY, body, &etag).await {
+                Ok(_) => return Ok(true),
+                Err(CarryError::Conflict(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(CarryError::Conflict(
+            "repository config kept changing".into(),
+        ))
+    }
+
+    /// The repo data key, when encrypted.
+    pub fn data_key(&self) -> Option<&DataKey> {
+        match &self.cipher {
+            Cipher::Encrypted(k) => Some(k),
+            Cipher::None => None,
+        }
+    }
+
+    /// The same keys, rooted at a sub-prefix of this repo's store.
+    pub fn scoped(&self, sub: &str) -> Repo {
+        Repo {
+            store: self.store.scoped(sub),
+            config: self.config.clone(),
+            cipher: self.cipher.clone(),
+        }
     }
 
     /// Id a blob would get (without uploading).
