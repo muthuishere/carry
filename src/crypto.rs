@@ -140,6 +140,34 @@ impl DataKey {
             .map_err(|_| CarryError::Invalid("bad data key length".into()))?;
         Ok(Self::from_raw(arr))
     }
+    /// Wrap bound to a context string (e.g. a user id) through the AEAD associated data,
+    /// so a wrapped key copied to another user's record does not open there.
+    pub fn wrap_bound(&self, mk: &MasterKey, bind: &str) -> WrappedKey {
+        let sealed = seal_raw(&mk.cipher(), &self.key, &bound_aad(bind));
+        WrappedKey {
+            kid: mk.key_id(),
+            data: B64.encode(sealed),
+        }
+    }
+    /// Unwrap a key written by `wrap_bound` for the same `bind`.
+    pub fn unwrap_bound(ws: &[WrappedKey], mk: &MasterKey, bind: &str) -> Result<Self> {
+        let w = ws.iter().find(|w| w.kid == mk.key_id()).ok_or_else(|| {
+            CarryError::BadKey("master key does not match this key record".into())
+        })?;
+        let raw = B64
+            .decode(&w.data)
+            .map_err(|_| CarryError::Invalid("wrapped key not base64".into()))?;
+        let pt = open_raw(&mk.cipher(), &raw, &bound_aad(bind)).map_err(|_| {
+            CarryError::BadKey(
+                "master key does not unwrap this key record (wrong key, or a record copied from elsewhere)"
+                    .into(),
+            )
+        })?;
+        let arr: [u8; 32] = pt
+            .try_into()
+            .map_err(|_| CarryError::Invalid("bad data key length".into()))?;
+        Ok(Self::from_raw(arr))
+    }
     /// Unwrap with whichever record matches `mk`.
     pub fn unwrap_any(ws: &[WrappedKey], mk: &MasterKey) -> Result<Self> {
         match ws.iter().find(|w| w.kid == mk.key_id()) {
@@ -152,6 +180,12 @@ impl DataKey {
     fn cipher(&self) -> XChaCha20Poly1305 {
         XChaCha20Poly1305::new((&self.key).into())
     }
+}
+
+fn bound_aad(bind: &str) -> Vec<u8> {
+    let mut a = b"carry bound data key v1\0".to_vec();
+    a.extend_from_slice(bind.as_bytes());
+    a
 }
 
 fn seal_raw(c: &XChaCha20Poly1305, pt: &[u8], aad: &[u8]) -> Vec<u8> {

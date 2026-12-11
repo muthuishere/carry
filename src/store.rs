@@ -165,6 +165,22 @@ impl Store {
         &self.prefix
     }
 
+    /// The same bucket and credentials, rooted at `<prefix>/<sub>`. Used for per-user
+    /// namespaces, so a user's objects can be listed and purged as one prefix.
+    pub fn scoped(&self, sub: &str) -> Store {
+        let sub = sub.trim_matches('/');
+        let prefix = match (self.prefix.is_empty(), sub.is_empty()) {
+            (_, true) => self.prefix.clone(),
+            (true, false) => sub.to_string(),
+            (false, false) => format!("{}/{}", self.prefix, sub),
+        };
+        Store {
+            inner: self.inner.clone(),
+            prefix,
+            bucket: self.bucket.clone(),
+        }
+    }
+
     fn path(&self, key: &str) -> Path {
         let key = key.trim_start_matches('/');
         if self.prefix.is_empty() {

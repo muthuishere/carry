@@ -189,6 +189,24 @@ impl Repo {
         self.cipher.is_encrypted()
     }
 
+    /// A repo view with an explicit cipher (per-user data key) over `store`.
+    pub fn with_cipher(store: Store, config: RepoConfig, cipher: Cipher) -> Repo {
+        Repo {
+            store,
+            config,
+            cipher,
+        }
+    }
+
+    /// The same keys, rooted at a sub-prefix of this repo's store.
+    pub fn scoped(&self, sub: &str) -> Repo {
+        Repo {
+            store: self.store.scoped(sub),
+            config: self.config.clone(),
+            cipher: self.cipher.clone(),
+        }
+    }
+
     /// Id a blob would get (without uploading).
     pub fn blob_id(&self, plaintext: &[u8]) -> String {
         self.cipher.blob_id(plaintext)

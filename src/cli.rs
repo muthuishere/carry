@@ -97,6 +97,51 @@ pub enum Command {
     /// Manage named profiles
     #[command(subcommand)]
     Profile(ProfileCmd),
+    /// Per-user state: create, list, delete users (the caller names the user)
+    #[command(subcommand)]
+    User(UserCmd),
+    /// A user's apps: list, configure, health status, remove
+    #[command(subcommand)]
+    App(AppCmd),
+    /// Run an app's tool as a user: restore its config to a private dir, run, write back if changed, wipe
+    Exec {
+        user: String,
+        /// app[@account], e.g. gh@work (account defaults to "default")
+        app: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UserCmd {
+    Create { id: String },
+    Ls,
+    Rm { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AppCmd {
+    /// Configured app accounts of a user, plus the catalog
+    Ls { user: String },
+    /// Store credentials for app[@account]
+    Configure {
+        user: String,
+        app: String,
+        /// Read credentials from stdin (a token, or JSON); never echoed
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Live health check: ready | needs_login | expired
+    Status { user: String, app: Option<String> },
+    /// Revoke where the app supports it, then delete the account and its history
+    Rm {
+        user: String,
+        app: String,
+        /// Delete even if the revoke fails
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -195,6 +240,9 @@ impl Command {
             Command::Run { .. } => "run",
             Command::Tool(_) => "tool",
             Command::Profile(_) => "profile",
+            Command::User(_) => "user",
+            Command::App(_) => "app",
+            Command::Exec { .. } => "exec",
         }
     }
 
@@ -208,6 +256,10 @@ impl Command {
             | Command::Rollback { .. } => true,
             Command::Env(e) => !matches!(e, EnvCmd::Get { .. }),
             Command::Tool(t) => !matches!(t, ToolCmd::Ls { .. } | ToolCmd::Keygen { .. }),
+            Command::User(u) => !matches!(u, UserCmd::Ls),
+            // status and exec write back credentials a tool refreshed
+            Command::App(a) => !matches!(a, AppCmd::Ls { .. }),
+            Command::Exec { .. } => true,
             _ => false,
         }
     }
@@ -570,6 +622,45 @@ async fn dispatch(cli: Cli) -> Result<Outcome> {
             ToolCmd::Rm { state, name } => adapter::tool_rm(&s, &state, &name).await?,
             ToolCmd::Keygen { out } => adapter::tool_keygen(&s, out.as_deref()).await?,
         },
+        Command::User(u) => match u {
+            UserCmd::Create { id } => crate::users::user_create(&s, &id).await?,
+            UserCmd::Ls => crate::users::user_ls(&s).await?,
+            UserCmd::Rm { id } => crate::users::user_rm(&s, &id).await?,
+        },
+        Command::App(a) => match a {
+            AppCmd::Ls { user } => crate::users::app_ls(&s, &user).await?,
+            AppCmd::Configure { user, app, stdin } => {
+                if !stdin {
+                    return Err(CarryError::Usage(
+                        "app configure needs --stdin (browser login is not in this version)"
+                            .into(),
+                    ));
+                }
+                use std::io::IsTerminal;
+                if std::io::stdin().is_terminal() {
+                    return Err(CarryError::Usage(
+                        "--stdin expects piped input; carry never prompts".into(),
+                    ));
+                }
+                let mut buf = Vec::new();
+                std::io::stdin()
+                    .read_to_end(&mut buf)
+                    .map_err(|e| CarryError::Internal(anyhow!("reading stdin: {e}")))?;
+                crate::users::app_configure(&s, &user, &app, &buf).await?
+            }
+            AppCmd::Status { user, app } => {
+                crate::users::app_status(&s, &user, app.as_deref()).await?
+            }
+            AppCmd::Rm { user, app, force } => {
+                crate::users::app_rm(&s, &user, &app, force).await?
+            }
+        },
+        Command::Exec { user, app, args } => {
+            match crate::users::exec(&s, &user, &app, args).await? {
+                crate::users::ExecResult::Exit(c) => return Ok(Outcome::Exit(c)),
+                crate::users::ExecResult::Json(v) => v,
+            }
+        }
         Command::Profile(_) => unreachable!("handled above"),
     };
     Ok(Outcome::Json(v))
