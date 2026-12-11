@@ -53,6 +53,9 @@ rotate)
   exit 0;;
 writehome)
   echo "$tok" > "$HOME/copied-token"; echo "$tok" > "$TMPDIR/copied-token"; exit 0;;
+addfile)
+  sleep 0.3; echo "$2" > "$GH_CONFIG_DIR/extra-$2"; exit 0;;
+lsfiles) ls "$GH_CONFIG_DIR"; exit 0;;
 fail) echo "failing on purpose" >&2; exit 7;;
 crash) kill -9 $$;;
 esac
@@ -66,7 +69,8 @@ f="$AZURE_CONFIG_DIR/msal_token_cache.json"
 case "$1" in
 refresh)
   rt=$(cat "$f")
-  sleep 0.2   # widen the race window: without the lease two runs would reuse one token
+  d=$2; [ -z "$d" ] && d=0.2
+  sleep "$d"   # widen the race window: without the lease two runs would reuse one token
   new=$(curl -fsS -X POST --data "refresh_token=$rt" "$(cat "$here/../oauth_url")/token") || {
     echo "invalid_grant: refresh token rejected" >&2; exit 9; }
   printf '%s' "$new" > "$f"
@@ -550,14 +554,24 @@ fn t02_user_keys_isolated_and_wrong_master_key_is_bad_key() {
     h.ok(&["user", "create", "bob"], None);
     h.configure("alice", "gh", "fake-gh-token-alice");
     h.configure("bob", "gh", "fake-gh-token-bob");
-    // the bucket only ever holds ciphertext
+    // the bucket only ever holds ciphertext: no plaintext token, and no manifest or blob
+    // body decompresses (an unencrypted one would: format byte, then zstd)
+    let mut sealed = 0;
     for k in h.raw_keys("") {
         let b = h.raw_get(&k);
         assert!(
             !contains(&b, b"fake-gh-token"),
             "plaintext credential in {k}"
         );
+        if k.contains("/manifests/") || k.contains("/blobs/") {
+            assert!(zstd::decode_all(&b[1..]).is_err(), "{k} is not encrypted");
+            sealed += 1;
+        }
     }
+    assert!(
+        sealed >= 4,
+        "expected manifests of both users, found {sealed}"
+    );
     // a wrong master key: bad_key, exit 4, on every per-user command
     let wrong = random_key();
     let w = [("CARRY_KEY", wrong.as_str())];
@@ -897,6 +911,13 @@ fn t09_status_ready_needs_login_expired_and_revoke_on_rm() {
     assert_eq!(st("gh@old"), "expired");
     assert_eq!(st("gh@none"), "needs_login");
     assert_eq!(st("gh@never"), "needs_login");
+    // a rotating app takes a lease; an unconfigured account must not leave one behind
+    assert_eq!(st("az@never"), "needs_login");
+    assert_eq!(h.raw_keys("users/alice/apps/az"), Vec::<String>::new());
+    assert_eq!(
+        h.err(&["app", "rm", "alice", "az@never"], None, &[]),
+        (2, "not_found".into())
+    );
     let all = h.ok(&["app", "status", "alice"], None);
     let mut got: Vec<(String, String)> = all["apps"]
         .as_array()
@@ -1084,4 +1105,141 @@ fn t10_json_contract_one_envelope_no_prompts_exit_codes() {
     h.configure("bob", "gh", "fake-gh-token-bob");
     let o = h.run(&["exec", "bob", "gh", "--", "whoami"], None, &[]);
     assert!(String::from_utf8_lossy(&o.stdout).starts_with("config_dir="));
+    // --json before "--" is carry's; after "--" it belongs to the tool
+    let o = h.run(&["exec", "bob", "gh", "--json", "--", "whoami"], None, &[]);
+    assert_eq!(envelope(&o)["result"]["exit_code"], 0);
+    let o = h.run(&["exec", "bob", "gh", "--", "whoami", "--json"], None, &[]);
+    assert!(String::from_utf8_lossy(&o.stdout).starts_with("config_dir="));
+}
+
+// ---------- lease renewal and lease-wait timeout ----------
+
+/// A rotating exec that outlives the 15 s lease TTL keeps its lease by renewing it: a second
+/// exec waits instead of restoring the same single-use token, and a third with a short
+/// --timeout gives up with conflict (exit 5).
+#[test]
+fn t11_long_rotating_exec_renews_lease_and_waiters_time_out() {
+    let Some(h) = H::new("t11") else { return };
+    let (url, prov) = start_provider("fake-rt-0");
+    std::fs::write(h.path("oauth_url"), &url).unwrap();
+    h.ok(&["user", "create", "alice"], None);
+    h.configure(
+        "alice",
+        "az",
+        r#"{"files": {"az/msal_token_cache.json": "fake-rt-0"}}"#,
+    );
+    let (a, b, c) = std::thread::scope(|sc| {
+        let a = sc.spawn(|| {
+            h.run_with(
+                &[
+                    "--json",
+                    "--timeout",
+                    "90",
+                    "exec",
+                    "alice",
+                    "az",
+                    "--",
+                    "refresh",
+                    "20",
+                ],
+                None,
+                &[],
+                false,
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let b = sc.spawn(|| {
+            h.run_with(
+                &[
+                    "--json",
+                    "--timeout",
+                    "90",
+                    "exec",
+                    "alice",
+                    "az",
+                    "--",
+                    "refresh",
+                ],
+                None,
+                &[],
+                false,
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let c = h.run_with(
+            &[
+                "--json",
+                "--timeout",
+                "1",
+                "exec",
+                "alice",
+                "az",
+                "--",
+                "show",
+            ],
+            None,
+            &[],
+            false,
+        );
+        (a.join().unwrap(), b.join().unwrap(), c)
+    });
+    let c = envelope(&c);
+    assert_eq!(c["error"]["code"], "conflict", "{c}");
+    for o in [&a, &b] {
+        let v = envelope(o);
+        assert_eq!(v["result"]["exit_code"], 0, "{v}");
+    }
+    let (rotations, stale) = {
+        let g = prov.lock().unwrap();
+        (g.rotations, g.stale)
+    };
+    assert_eq!(
+        (rotations, stale),
+        (2, 0),
+        "a waiter restored a token the long run still held"
+    );
+    assert_eq!(h.version("alice", "az", "default"), Some(3));
+}
+
+// ---------- three-way merge through the CLI ----------
+
+/// Non-rotating apps run concurrently and take the lease only to write back; disjoint
+/// changes all land (no last-writer-wins).
+#[test]
+fn t12_concurrent_non_rotating_execs_merge_disjoint_changes() {
+    let Some(h) = H::new("t12") else { return };
+    h.ok(&["user", "create", "alice"], None);
+    h.configure("alice", "gh", "fake-gh-token-t12");
+    const N: usize = 4;
+    let names: Vec<String> = (1..=N).map(|i| i.to_string()).collect();
+    let outs: Vec<Output> = std::thread::scope(|sc| {
+        let hs: Vec<_> = names
+            .iter()
+            .map(|n| {
+                let h = &h;
+                sc.spawn(move || {
+                    h.run_with(
+                        &["--json", "exec", "alice", "gh", "--", "addfile", n],
+                        None,
+                        &[],
+                        false,
+                    )
+                })
+            })
+            .collect();
+        hs.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    for o in &outs {
+        let v = envelope(o);
+        assert_eq!(v["result"]["written_back"], true, "{v}");
+    }
+    let r = h.exec_json("alice", "gh", &["lsfiles"]);
+    let ls = r["stdout"].as_str().unwrap();
+    for n in &names {
+        assert!(
+            ls.lines().any(|l| l == format!("extra-{n}")),
+            "extra-{n} lost: {ls}"
+        );
+    }
+    assert_eq!(h.version("alice", "gh", "default"), Some(1 + N as u64));
 }

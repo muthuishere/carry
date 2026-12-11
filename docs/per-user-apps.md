@@ -19,6 +19,10 @@ carry exec <id> <app>[@account] -- <args>            # restore, run, write back 
 
 The account defaults to `default`. Result shapes and exit codes are in [cli-contract.md](cli-contract.md).
 
+Carry's own flags go before `--`: `carry exec u1 gh --json -- api user`; anything after `--`
+goes to the tool. `exec`, `app status` (whose health check may write back a refreshed token) and
+the other writing commands are refused under a read-only profile.
+
 `exec` without `--json` passes the tool's stdio through and exits with its exit code, like
 `run`. With `--json` it captures the tool's output into one envelope and exits 0; the
 tool's code is `result.exit_code`. Passthrough cannot tell a tool's exit 3 from carry's
@@ -179,10 +183,11 @@ single binaries. The proposal:
 - **Bucket versioning.** On a versioned bucket, deletes leave noncurrent versions behind. "No
   object remains" then needs a lifecycle rule or version deletes, which `object_store` does not
   expose.
-- **`user rm` racing an `exec`.** A write-back that lands after the purge leaves objects nobody
-  can decrypt; `user rm` retries the listing 3 times. A tombstone would close this.
+- **`user rm` / `app rm` racing an `exec`.** A write-back that lands after the purge leaves
+  orphan manifests and blobs (after `user rm`, nobody can decrypt them). Both rm commands retry
+  the listing 3 times. A tombstone, or taking the account lease during rm, would close this.
 - **Tool resolution.** `exec` resolves the tool on PATH; it is not yet wired to the signed tool
   store (ADR 0006).
 - **Long runs.** A long `exec` of a rotating app holds the account lease for its whole run.
-- **apl.** apl's `XDG_DATA_HOME` may hold large stores (WhatsApp) that are not credentials; its
-  catalog entry needs an ignore list from apl's owner.
+- **apl.** apl's entry is unverified: its `XDG_DATA_HOME` may hold large data that is not
+  credentials, so it needs an ignore list from apl's owner.

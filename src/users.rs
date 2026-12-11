@@ -1041,6 +1041,11 @@ pub async fn run_sandbox(
     capture: bool,
     write_back: bool,
 ) -> Result<SandboxOut> {
+    // Check first: acquiring a lease creates the lease object, which would make an
+    // unconfigured account look like it exists.
+    if a.repo.read_head(&a.state).await?.is_none() {
+        return Err(a.not_configured());
+    }
     let guard = if a.app.rotates {
         Some(LeaseGuard::acquire(&a.repo, &a.state, timeout(s)).await?)
     } else {

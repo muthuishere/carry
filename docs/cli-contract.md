@@ -58,6 +58,6 @@ A state path is `<state>:<absolute path>`, e.g. `web-1:/etc/app.yaml`.
 | `app configure <id> <app>[@account] --stdin` | `{"user": str, "app": str, "account": str, "version": int}`; stdin is a token or JSON, never echoed; without `--stdin` or with empty stdin: `usage` |
 | `app status <id> [<app>[@account]]` | `{"user": str, "apps": [{"app": str, "account": str, "status": "ready"|"needs_login"|"expired"|"unknown", "reason"?: str}]}` |
 | `app rm <id> <app>[@account] [--force]` | `{"user": str, "app": str, "account": str, "revoke": "revoked"|"unsupported"|"failed", "deleted": int}`; a failed revoke without `--force` is `refused` and deletes nothing |
-| `exec <id> <app>[@account] -- <args...>` | without `--json`: the tool's own stdio, exit code = the tool's (like `run`); with `--json`: `{"user": str, "app": str, "account": str, "exit_code": int, "stdout": str, "stderr": str, "written_back": bool, "version": int|null}`, exit 0 |
+| `exec <id> <app>[@account] -- <args...>` | without `--json`: the tool's own stdio, exit code = the tool's (like `run`); with `--json` (before `--`; after `--` it is the tool's): `{"user": str, "app": str, "account": str, "exit_code": int, "stdout": str, "stderr": str, "written_back": bool, "version": int|null}`, exit 0 |
 | `profile list` | `{"current": str|null, "profiles": [str]}` |
 | `profile use <name>` / `profile current` | `{"current": str}` |
