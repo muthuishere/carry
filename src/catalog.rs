@@ -69,7 +69,15 @@ pub const APPS: &[App] = &[
         fixed_env: &[("GH_NO_UPDATE_NOTIFIER", "1"), ("GH_PROMPT_DISABLED", "1")],
         secret_env: &[],
         ignore: &["gh/state.yml"],
-        login: Some(&["auth", "login", "--web", "--hostname", "github.com", "--git-protocol", "https"]),
+        login: Some(&[
+            "auth",
+            "login",
+            "--web",
+            "--hostname",
+            "github.com",
+            "--git-protocol",
+            "https",
+        ]),
         health: Some(Health {
             args: &["auth", "status"],
             expired_markers: &["is invalid", "bad credentials", "expired"],
@@ -92,7 +100,12 @@ pub const APPS: &[App] = &[
         login: Some(&["sso", "login", "--no-browser"]),
         health: Some(Health {
             args: &["sts", "get-caller-identity"],
-            expired_markers: &["expiredtoken", "requestexpired", "invalidclienttokenid", "signaturedoesnotmatch"],
+            expired_markers: &[
+                "expiredtoken",
+                "requestexpired",
+                "invalidclienttokenid",
+                "signaturedoesnotmatch",
+            ],
         }),
         // Deleting a static access key needs iam:DeleteAccessKey on it; out of scope.
         revoke: None,
@@ -103,9 +116,19 @@ pub const APPS: &[App] = &[
         name: "az",
         tool: "az",
         paths: &[p("AZURE_CONFIG_DIR", "az", true)],
-        fixed_env: &[("AZURE_CORE_COLLECT_TELEMETRY", "no"), ("AZURE_CORE_NO_COLOR", "1"), ("AZURE_CORE_ONLY_SHOW_ERRORS", "1")],
+        fixed_env: &[
+            ("AZURE_CORE_COLLECT_TELEMETRY", "no"),
+            ("AZURE_CORE_NO_COLOR", "1"),
+            ("AZURE_CORE_ONLY_SHOW_ERRORS", "1"),
+        ],
         secret_env: &[],
-        ignore: &["az/commands", "az/telemetry", "az/logs", "az/versionCheck.json", "az/command_index.json"],
+        ignore: &[
+            "az/commands",
+            "az/telemetry",
+            "az/logs",
+            "az/versionCheck.json",
+            "az/command_index.json",
+        ],
         login: Some(&["login", "--use-device-code"]),
         health: Some(Health {
             args: &["account", "get-access-token", "--output", "none"],
@@ -120,9 +143,18 @@ pub const APPS: &[App] = &[
         name: "gcloud",
         tool: "gcloud",
         paths: &[p("CLOUDSDK_CONFIG", "gcloud", true)],
-        fixed_env: &[("CLOUDSDK_CORE_DISABLE_PROMPTS", "1"), ("CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK", "1")],
+        fixed_env: &[
+            ("CLOUDSDK_CORE_DISABLE_PROMPTS", "1"),
+            ("CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK", "1"),
+        ],
         secret_env: &[],
-        ignore: &["gcloud/logs", "gcloud/.last_survey_prompt.yaml", "gcloud/.last_update_check.json", "gcloud/.last_opt_in_prompt.yaml", "gcloud/gce"],
+        ignore: &[
+            "gcloud/logs",
+            "gcloud/.last_survey_prompt.yaml",
+            "gcloud/.last_update_check.json",
+            "gcloud/.last_opt_in_prompt.yaml",
+            "gcloud/gce",
+        ],
         login: Some(&["auth", "login", "--no-launch-browser"]),
         health: Some(Health {
             args: &["auth", "print-access-token"],
@@ -152,7 +184,10 @@ pub const APPS: &[App] = &[
     App {
         name: "apl",
         tool: "apl",
-        paths: &[p("XDG_CONFIG_HOME", "xdg/config", true), p("XDG_DATA_HOME", "xdg/data", true)],
+        paths: &[
+            p("XDG_CONFIG_HOME", "xdg/config", true),
+            p("XDG_DATA_HOME", "xdg/data", true),
+        ],
         fixed_env: &[],
         secret_env: &["APL_MASTER_KEY"],
         ignore: &[],
@@ -177,7 +212,9 @@ pub fn names() -> Vec<&'static str> {
 
 /// Substitute `{account}` in catalog args.
 pub fn render(args: &[&str], account: &str) -> Vec<String> {
-    args.iter().map(|a| a.replace("{account}", account)).collect()
+    args.iter()
+        .map(|a| a.replace("{account}", account))
+        .collect()
 }
 
 impl App {
@@ -185,7 +222,8 @@ impl App {
     pub fn owns(&self, rel: &str) -> bool {
         self.paths.iter().any(|p| {
             if p.is_dir {
-                rel.strip_prefix(p.rel).is_some_and(|r| r.starts_with('/') && r.len() > 1)
+                rel.strip_prefix(p.rel)
+                    .is_some_and(|r| r.starts_with('/') && r.len() > 1)
             } else {
                 rel == p.rel
             }
@@ -231,6 +269,9 @@ mod tests {
         let gc = get("gcloud").unwrap();
         assert!(gc.ignored("gcloud/logs/2026.12.11/x.log"));
         assert!(!gc.ignored("gcloud/logsx"));
-        assert_eq!(render(&["logout", "{account}", "--yes"], "work"), vec!["logout", "work", "--yes"]);
+        assert_eq!(
+            render(&["logout", "{account}", "--yes"], "work"),
+            vec!["logout", "work", "--yes"]
+        );
     }
 }

@@ -41,9 +41,27 @@ const LEASE_RENEW: Duration = Duration::from_secs(5);
 /// secrets, the bucket's AWS credentials, and any token env (GH_TOKEN, ...) that would
 /// override the per-user config dir.
 const ENV_ALLOW: &[&str] = &[
-    "PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "COLORTERM",
-    "NO_COLOR", "TZ", "USER", "LOGNAME", "SHELL", "SSL_CERT_FILE", "SSL_CERT_DIR",
-    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "TZ",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,7 +78,8 @@ struct UserKeyRecord {
 fn check_name(kind: &str, v: &str) -> Result<()> {
     let ok = !v.is_empty()
         && v.len() <= 64
-        && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         && v.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
     if ok {
         Ok(())
@@ -107,7 +126,9 @@ fn keep_versions() -> Result<usize> {
 
 fn master_key(s: &Settings) -> Result<MasterKey> {
     let k = s.master_key.as_deref().ok_or_else(|| {
-        CarryError::BadKey("per-user state needs a master key: set CARRY_KEY or CARRY_KEY_FILE".into())
+        CarryError::BadKey(
+            "per-user state needs a master key: set CARRY_KEY or CARRY_KEY_FILE".into(),
+        )
     })?;
     MasterKey::from_base64(k)
 }
@@ -199,7 +220,8 @@ pub async fn user_create(s: &Settings, id: &str) -> Result<Value> {
             break;
         }
     }
-    let repo = repo.ok_or_else(|| CarryError::Conflict(format!("user '{id}' created concurrently")))?;
+    let repo =
+        repo.ok_or_else(|| CarryError::Conflict(format!("user '{id}' created concurrently")))?;
     let state = user_state(id);
     let created = if repo.read_head(&state).await?.is_some() {
         false
@@ -351,7 +373,11 @@ pub async fn app_ls(s: &Settings, id: &str) -> Result<Value> {
 
 fn holder_id() -> String {
     let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "carry".into());
-    format!("{host}-{}-{}", std::process::id(), hex::encode(rand::random::<[u8; 8]>()))
+    format!(
+        "{host}-{}-{}",
+        std::process::id(),
+        hex::encode(rand::random::<[u8; 8]>())
+    )
 }
 
 /// A held account lease, renewed in the background until released.
@@ -369,7 +395,10 @@ impl LeaseGuard {
         let deadline = Instant::now() + timeout;
         let mut attempt = 0u32;
         let lease = loop {
-            match repo.acquire_lease(state, &holder, Some(LEASE_TTL_SECS)).await {
+            match repo
+                .acquire_lease(state, &holder, Some(LEASE_TTL_SECS))
+                .await
+            {
                 Ok(l) => break l,
                 Err(CarryError::Conflict(m)) => {
                     if Instant::now() >= deadline {
@@ -377,7 +406,8 @@ impl LeaseGuard {
                     }
                     let cap = (20u64 << attempt.min(5)).min(500);
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(10 + rand::random::<u64>() % cap)).await;
+                    tokio::time::sleep(Duration::from_millis(10 + rand::random::<u64>() % cap))
+                        .await;
                 }
                 Err(e) => return Err(e),
             }
@@ -452,7 +482,9 @@ fn file_entry(repo: &Repo, bytes: Vec<u8>, mode: u32) -> (Entry, Option<Vec<u8>>
 }
 
 fn entries_of(snap: &Snap) -> BTreeMap<String, Entry> {
-    snap.iter().map(|(k, (e, _))| (k.clone(), e.clone())).collect()
+    snap.iter()
+        .map(|(k, (e, _))| (k.clone(), e.clone()))
+        .collect()
 }
 
 /// Upload the blobs a snapshot needs. Call only while holding the account lease, so a
@@ -586,12 +618,12 @@ fn one_line(what: &str, v: &str) -> Result<()> {
     Ok(())
 }
 
+/// Config files (relative to the config root) and stored env from `--stdin`.
+pub type Configured = (BTreeMap<String, Vec<u8>>, BTreeMap<String, String>);
+
 /// Turn `--stdin` input into config files (relative to the config root) and stored env.
 /// Error messages never include the input.
-pub fn parse_configure(
-    app: &App,
-    input: &[u8],
-) -> Result<(BTreeMap<String, Vec<u8>>, BTreeMap<String, String>)> {
+pub fn parse_configure(app: &App, input: &[u8]) -> Result<Configured> {
     let text = std::str::from_utf8(input)
         .map_err(|_| CarryError::Usage("--stdin input is not UTF-8".into()))?;
     let trimmed = text.trim();
@@ -635,24 +667,30 @@ pub fn parse_configure(
         || inp.region.is_some();
     match app.configure {
         Configure::GhToken if inp.token.is_some() || inp.host.is_some() => {
-            let token = inp.token.take().ok_or_else(|| CarryError::Usage("gh needs a token".into()))?;
+            let token = inp
+                .token
+                .take()
+                .ok_or_else(|| CarryError::Usage("gh needs a token".into()))?;
             one_line("token", &token)?;
             let host = inp.host.take().unwrap_or_else(|| "github.com".into());
             one_line("host", &host)?;
             files.insert(
                 "gh/hosts.yml".into(),
-                format!("{host}:\n    oauth_token: {token}\n    git_protocol: https\n").into_bytes(),
+                format!("{host}:\n    oauth_token: {token}\n    git_protocol: https\n")
+                    .into_bytes(),
             );
         }
         Configure::AwsKeys if typed => {
-            let (Some(ak), Some(sk)) = (inp.access_key_id.take(), inp.secret_access_key.take()) else {
+            let (Some(ak), Some(sk)) = (inp.access_key_id.take(), inp.secret_access_key.take())
+            else {
                 return Err(CarryError::Usage(
                     "aws needs access_key_id and secret_access_key".into(),
                 ));
             };
             one_line("access_key_id", &ak)?;
             one_line("secret_access_key", &sk)?;
-            let mut cred = format!("[default]\naws_access_key_id = {ak}\naws_secret_access_key = {sk}\n");
+            let mut cred =
+                format!("[default]\naws_access_key_id = {ak}\naws_secret_access_key = {sk}\n");
             if let Some(t) = inp.session_token.take() {
                 one_line("session_token", &t)?;
                 cred.push_str(&format!("aws_session_token = {t}\n"));
@@ -675,7 +713,9 @@ pub fn parse_configure(
     }
     for (rel, content) in std::mem::take(&mut inp.files) {
         let ok = !rel.starts_with('/')
-            && rel.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+            && rel
+                .split('/')
+                .all(|s| !s.is_empty() && s != "." && s != "..")
             && app.owns(&rel);
         if !ok {
             return Err(CarryError::Usage(format!(
@@ -774,20 +814,29 @@ pub fn exec_base() -> PathBuf {
 
 fn mkdir_private(p: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p)
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(p)
 }
 
 impl ExecDir {
     pub fn new() -> Result<ExecDir> {
         use std::os::unix::fs::DirBuilderExt;
         let base = exec_base();
-        mkdir_private(&base)
-            .map_err(|e| CarryError::Internal(anyhow::anyhow!("exec dir {}: {e}", base.display())))?;
-        let root = base.join(format!("carry-exec-{}", hex::encode(rand::random::<[u8; 12]>())));
+        mkdir_private(&base).map_err(|e| {
+            CarryError::Internal(anyhow::anyhow!("exec dir {}: {e}", base.display()))
+        })?;
+        let root = base.join(format!(
+            "carry-exec-{}",
+            hex::encode(rand::random::<[u8; 12]>())
+        ));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&root)
-            .map_err(|e| CarryError::Internal(anyhow::anyhow!("exec dir {}: {e}", root.display())))?;
+            .map_err(|e| {
+                CarryError::Internal(anyhow::anyhow!("exec dir {}: {e}", root.display()))
+            })?;
         let d = ExecDir { root };
         for sub in ["cfg", "home", "tmp"] {
             mkdir_private(&d.root.join(sub))
@@ -807,7 +856,10 @@ impl Drop for ExecDir {
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_dir_all(&self.root) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("carry: warning: could not wipe {}: {e}", self.root.display());
+                eprintln!(
+                    "carry: warning: could not wipe {}: {e}",
+                    self.root.display()
+                );
             }
         }
     }
@@ -820,18 +872,27 @@ async fn materialise(a: &Account, m: &Manifest, cfg: &Path) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     for p in a.app.paths {
         let target = cfg.join(p.rel);
-        let dir = if p.is_dir { target.as_path() } else { target.parent().unwrap_or(cfg) };
+        let dir = if p.is_dir {
+            target.as_path()
+        } else {
+            target.parent().unwrap_or(cfg)
+        };
         mkdir_private(dir).map_err(|e| CarryError::Internal(anyhow::anyhow!("mkdir: {e}")))?;
     }
     for (path, e) in &m.entries {
         crate::ops::check_path(path)?;
         let rel = path.trim_start_matches('/');
         if !a.app.owns(rel) {
-            return Err(CarryError::Invalid(format!("{path} is outside {}'s config paths", a.app.name)));
+            return Err(CarryError::Invalid(format!(
+                "{path} is outside {}'s config paths",
+                a.app.name
+            )));
         }
         let bytes = match e.kind {
             EntryKind::Symlink => {
-                return Err(CarryError::Invalid(format!("{path}: symlinks are not restored")))
+                return Err(CarryError::Invalid(format!(
+                    "{path}: symlinks are not restored"
+                )))
             }
             EntryKind::File => match (&e.inline, &e.blob) {
                 (Some(i), _) => B64
@@ -843,7 +904,8 @@ async fn materialise(a: &Account, m: &Manifest, cfg: &Path) -> Result<()> {
         };
         let dest = cfg.join(rel);
         if let Some(parent) = dest.parent() {
-            mkdir_private(parent).map_err(|e| CarryError::Internal(anyhow::anyhow!("mkdir: {e}")))?;
+            mkdir_private(parent)
+                .map_err(|e| CarryError::Internal(anyhow::anyhow!("mkdir: {e}")))?;
         }
         let mut f = std::fs::OpenOptions::new()
             .write(true)
@@ -867,7 +929,12 @@ fn snapshot(a: &Account, cfg: &Path) -> Result<Snap> {
         let rd = match std::fs::read_dir(&dir) {
             Ok(r) => r,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(CarryError::Internal(anyhow::anyhow!("read {}: {e}", dir.display()))),
+            Err(e) => {
+                return Err(CarryError::Internal(anyhow::anyhow!(
+                    "read {}: {e}",
+                    dir.display()
+                )))
+            }
         };
         for ent in rd {
             let ent = ent.map_err(|e| CarryError::Internal(anyhow::anyhow!("readdir: {e}")))?;
@@ -890,7 +957,9 @@ fn snapshot(a: &Account, cfg: &Path) -> Result<Snap> {
                 }
                 let bytes = std::fs::read(&p)
                     .map_err(|e| CarryError::Internal(anyhow::anyhow!("read {rel}: {e}")))?;
-                let mode = md.permissions().mode() & 0o7777;
+                // Owner bits only: restore always writes private files, so group/other bits
+                // would read back differently and look like a change on every run.
+                let mode = md.permissions().mode() & 0o700;
                 out.insert(format!("/{rel}"), file_entry(&a.repo, bytes, mode));
             } else {
                 eprintln!("carry: warning: {rel} is not a regular file; not saved");
@@ -914,7 +983,10 @@ pub fn child_env(
     env.insert("HOME".into(), dir.join("home").display().to_string());
     env.insert("TMPDIR".into(), dir.join("tmp").display().to_string());
     for p in app.paths {
-        env.insert(p.var.into(), dir.join("cfg").join(p.rel).display().to_string());
+        env.insert(
+            p.var.into(),
+            dir.join("cfg").join(p.rel).display().to_string(),
+        );
     }
     for (k, v) in app.fixed_env {
         env.insert((*k).into(), (*v).into());
@@ -997,12 +1069,23 @@ async fn run_locked(
     let snap = snap?;
     let ours = entries_of(&snap);
     if !write_back || ours == base.entries {
-        return Ok(SandboxOut { exit_code, stdout, stderr, version: None });
+        return Ok(SandboxOut {
+            exit_code,
+            stdout,
+            stderr,
+            version: None,
+        });
     }
     let new_head = match guard {
         Some(g) => {
             upload(&a.repo, &snap).await?;
-            let m = next_manifest(Some((&head, &base)), "exec", a.label(), ours, base.env.clone());
+            let m = next_manifest(
+                Some((&head, &base)),
+                "exec",
+                a.label(),
+                ours,
+                base.env.clone(),
+            );
             let h = a.repo.commit(&a.state, Some(etag), &m).await?;
             prune_if_held(a, &h, g).await;
             h
@@ -1019,7 +1102,13 @@ async fn run_locked(
                 } else {
                     merge3(&base.entries, &ours, &theirs.entries)?
                 };
-                let m = next_manifest(Some((&h2, &theirs)), "exec", a.label(), merged, theirs.env.clone());
+                let m = next_manifest(
+                    Some((&h2, &theirs)),
+                    "exec",
+                    a.label(),
+                    merged,
+                    theirs.env.clone(),
+                );
                 let h = a.repo.commit(&a.state, Some(etag2), &m).await?;
                 prune_if_held(a, &h, &g).await;
                 Ok::<_, CarryError>(h)
@@ -1029,7 +1118,12 @@ async fn run_locked(
             r?
         }
     };
-    Ok(SandboxOut { exit_code, stdout, stderr, version: Some(new_head.seq) })
+    Ok(SandboxOut {
+        exit_code,
+        stdout,
+        stderr,
+        version: Some(new_head.seq),
+    })
 }
 
 async fn spawn_wait(
@@ -1042,7 +1136,9 @@ async fn spawn_wait(
     let mut cmd = tokio::process::Command::new(tool);
     cmd.args(args).env_clear().envs(env).kill_on_drop(true);
     if capture {
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
     }
     let child = cmd.spawn().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => CarryError::NotFound(format!("tool '{tool}' not on PATH")),
@@ -1057,7 +1153,10 @@ async fn spawn_wait(
             .map(|o| (crate::run::exit_code(o.status), o.stdout, o.stderr))
     } else {
         let mut child = child;
-        child.wait().await.map(|st| (crate::run::exit_code(st), Vec::new(), Vec::new()))
+        child
+            .wait()
+            .await
+            .map(|st| (crate::run::exit_code(st), Vec::new(), Vec::new()))
     };
     if let Some(f) = fwd {
         f.abort();
@@ -1098,8 +1197,12 @@ pub fn classify(h: &catalog::Health, code: i32, stdout: &[u8], stderr: &[u8]) ->
     if code == 0 {
         return "ready";
     }
-    let text = format!("{}\n{}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr))
-        .to_ascii_lowercase();
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    )
+    .to_ascii_lowercase();
     if h.expired_markers.iter().any(|m| text.contains(m)) {
         "expired"
     } else {
@@ -1118,12 +1221,17 @@ async fn status_of(s: &Settings, a: &Account) -> Result<Value> {
         v
     };
     let Some(h) = a.app.health else {
-        return Ok(with("unknown", Some("no health check in the catalog".into())));
+        return Ok(with(
+            "unknown",
+            Some("no health check in the catalog".into()),
+        ));
     };
     let args = catalog::render(h.args, &a.name);
     match run_sandbox(s, a, &args, true, true).await {
         Ok(o) => Ok(with(classify(&h, o.exit_code, &o.stdout, &o.stderr), None)),
-        Err(CarryError::NotFound(m)) if m.contains("not configured") => Ok(with("needs_login", None)),
+        Err(CarryError::NotFound(m)) if m.contains("not configured") => {
+            Ok(with("needs_login", None))
+        }
         Err(CarryError::NotFound(m)) => Ok(with("unknown", Some(m))),
         Err(e) => Err(e),
     }
@@ -1174,7 +1282,9 @@ pub async fn app_rm(s: &Settings, id: &str, spec: &str, force: bool) -> Result<V
         }
     };
     let deleted = purge(&a.repo.store, None).await?;
-    Ok(json!({"user": id, "app": app.name, "account": acct_name, "revoke": revoke, "deleted": deleted}))
+    Ok(
+        json!({"user": id, "app": app.name, "account": acct_name, "revoke": revoke, "deleted": deleted}),
+    )
 }
 
 #[cfg(test)]
@@ -1209,10 +1319,16 @@ mod tests {
         assert_eq!(merge3(&base, &ours, &ours).unwrap(), ours);
         // deletes merge too
         let ours_del = map(&[("/b", "1")]);
-        assert_eq!(merge3(&base, &ours_del, &theirs).unwrap(), map(&[("/b", "3"), ("/c", "1")]));
+        assert_eq!(
+            merge3(&base, &ours_del, &theirs).unwrap(),
+            map(&[("/b", "3"), ("/c", "1")])
+        );
         // both changed /a differently
         let theirs2 = map(&[("/a", "9"), ("/b", "1")]);
-        assert!(matches!(merge3(&base, &ours, &theirs2), Err(CarryError::Conflict(_))));
+        assert!(matches!(
+            merge3(&base, &ours, &theirs2),
+            Err(CarryError::Conflict(_))
+        ));
     }
 
     #[test]
@@ -1228,16 +1344,27 @@ mod tests {
         let err = parse_configure(gh, br#"{"token":"a\nb: c"}"#).unwrap_err();
         assert!(!err.to_string().contains("b: c"));
         let aws = catalog::get("aws").unwrap();
-        let (f, _) = parse_configure(aws, br#"{"access_key_id":"FAKEID","secret_access_key":"fake-secret","region":"eu-west-1"}"#).unwrap();
-        assert!(String::from_utf8_lossy(&f["aws/credentials"]).contains("aws_secret_access_key = fake-secret"));
+        let (f, _) = parse_configure(
+            aws,
+            br#"{"access_key_id":"FAKEID","secret_access_key":"fake-secret","region":"eu-west-1"}"#,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&f["aws/credentials"])
+            .contains("aws_secret_access_key = fake-secret"));
         assert!(String::from_utf8_lossy(&f["aws/config"]).contains("region = eu-west-1"));
         let err = parse_configure(aws, b"secret-raw-text").unwrap_err();
-        assert!(matches!(err, CarryError::Usage(_)) && !err.to_string().contains("secret-raw-text"));
+        assert!(
+            matches!(err, CarryError::Usage(_)) && !err.to_string().contains("secret-raw-text")
+        );
         // files must stay inside the app's config paths
         assert!(parse_configure(gh, br#"{"files":{"aws/credentials":"x"}}"#).is_err());
         assert!(parse_configure(gh, br#"{"files":{"gh/../../etc/passwd":"x"}}"#).is_err());
         let apl = catalog::get("apl").unwrap();
-        let (_, e) = parse_configure(apl, br#"{"env":{"APL_MASTER_KEY":"k"},"files":{"xdg/config/apl/config.yaml":"a: 1"}}"#).unwrap();
+        let (_, e) = parse_configure(
+            apl,
+            br#"{"env":{"APL_MASTER_KEY":"k"},"files":{"xdg/config/apl/config.yaml":"a: 1"}}"#,
+        )
+        .unwrap();
         assert_eq!(e["APL_MASTER_KEY"], "k");
         assert!(parse_configure(apl, br#"{"env":{"PATH":"/evil"}}"#).is_err());
         let kc = catalog::get("kubectl").unwrap();
@@ -1264,7 +1391,15 @@ mod tests {
         ];
         let stored = BTreeMap::from([("APL_MASTER_KEY".to_string(), "x".to_string())]);
         let env = child_env(gh, Path::new("/x/e"), &stored, process);
-        for k in ["GH_TOKEN", "GITHUB_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "CARRY_KEY", "CARRY_REPO", "APL_MASTER_KEY"] {
+        for k in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "CARRY_KEY",
+            "CARRY_REPO",
+            "APL_MASTER_KEY",
+        ] {
             assert!(!env.contains_key(k), "{k} leaked");
         }
         assert_eq!(env["GH_CONFIG_DIR"], "/x/e/cfg/gh");
@@ -1281,16 +1416,32 @@ mod tests {
     fn classify_health() {
         let h = catalog::get("gh").unwrap().health.unwrap();
         assert_eq!(classify(&h, 0, b"", b""), "ready");
-        assert_eq!(classify(&h, 1, b"", b"The token in hosts.yml is INVALID."), "expired");
-        assert_eq!(classify(&h, 1, b"", b"You are not logged into any GitHub hosts"), "needs_login");
+        assert_eq!(
+            classify(&h, 1, b"", b"The token in hosts.yml is INVALID."),
+            "expired"
+        );
+        assert_eq!(
+            classify(&h, 1, b"", b"You are not logged into any GitHub hosts"),
+            "needs_login"
+        );
     }
 
     #[test]
     fn exec_dir_is_private_and_wiped() {
         use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("CARRY_EXEC_DIR").is_none() && Path::new("/dev/shm").is_dir() {
+            assert_eq!(
+                exec_base(),
+                Path::new("/dev/shm"),
+                "Linux default must be tmpfs"
+            );
+        }
         let d = ExecDir::new().unwrap();
         let p = d.path().to_path_buf();
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         std::fs::write(d.cfg().join("secret"), "x").unwrap();
         drop(d);
         assert!(!p.exists());
@@ -1320,7 +1471,11 @@ mod tests {
                 created_at: chrono::Utc::now(),
             };
             let raw = serde_json::to_vec(&rec).unwrap();
-            store.scoped(&user_prefix(id)).put(USER_KEY, Bytes::from(raw.clone())).await.unwrap();
+            store
+                .scoped(&user_prefix(id))
+                .put(USER_KEY, Bytes::from(raw.clone()))
+                .await
+                .unwrap();
             repos.push((id, unwrap_user(&main, &mk, id, &raw).await.unwrap(), raw));
         }
         let (_, alice, alice_raw) = &repos[0];
@@ -1331,16 +1486,32 @@ mod tests {
         alice.commit("gh.default", None, &m).await.unwrap();
         let (h, _) = alice.read_head("gh.default").await.unwrap().unwrap();
         // copy alice's manifest object into bob's namespace: bob's key cannot open it
-        let obj = alice.store.get(&format!("manifests/{}", h.manifest)).await.unwrap();
-        bob.store.put(&format!("manifests/{}", h.manifest), obj).await.unwrap();
-        assert!(matches!(bob.load_manifest("gh.default", &h.manifest).await, Err(CarryError::Invalid(_))));
+        let obj = alice
+            .store
+            .get(&format!("manifests/{}", h.manifest))
+            .await
+            .unwrap();
+        bob.store
+            .put(&format!("manifests/{}", h.manifest), obj)
+            .await
+            .unwrap();
+        assert!(matches!(
+            bob.load_manifest("gh.default", &h.manifest).await,
+            Err(CarryError::Invalid(_))
+        ));
         // alice's key record under bob's id: refused (record names alice)
-        assert!(matches!(unwrap_user(&main, &mk, "bob", alice_raw).await, Err(CarryError::BadKey(_))));
+        assert!(matches!(
+            unwrap_user(&main, &mk, "bob", alice_raw).await,
+            Err(CarryError::BadKey(_))
+        ));
         // ... and with the name field rewritten, the AEAD binding still refuses it
         let mut forged: UserKeyRecord = serde_json::from_slice(alice_raw).unwrap();
         forged.user = "bob".into();
         let forged = serde_json::to_vec(&forged).unwrap();
-        assert!(matches!(unwrap_user(&main, &mk, "bob", &forged).await, Err(CarryError::BadKey(_))));
+        assert!(matches!(
+            unwrap_user(&main, &mk, "bob", &forged).await,
+            Err(CarryError::BadKey(_))
+        ));
         // wrong master key
         assert!(matches!(
             unwrap_user(&main, &MasterKey::generate(), "alice", alice_raw).await,

@@ -632,8 +632,7 @@ async fn dispatch(cli: Cli) -> Result<Outcome> {
             AppCmd::Configure { user, app, stdin } => {
                 if !stdin {
                     return Err(CarryError::Usage(
-                        "app configure needs --stdin (browser login is not in this version)"
-                            .into(),
+                        "app configure needs --stdin (browser login is not in this version)".into(),
                     ));
                 }
                 use std::io::IsTerminal;
@@ -651,9 +650,7 @@ async fn dispatch(cli: Cli) -> Result<Outcome> {
             AppCmd::Status { user, app } => {
                 crate::users::app_status(&s, &user, app.as_deref()).await?
             }
-            AppCmd::Rm { user, app, force } => {
-                crate::users::app_rm(&s, &user, &app, force).await?
-            }
+            AppCmd::Rm { user, app, force } => crate::users::app_rm(&s, &user, &app, force).await?,
         },
         Command::Exec { user, app, args } => {
             match crate::users::exec(&s, &user, &app, args).await? {
