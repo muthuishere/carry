@@ -227,8 +227,10 @@ pub const APPS: &[App] = &[
         // thinks it can open a browser. On Linux that needs DISPLAY, WAYLAND_DISPLAY or
         // MIR_SOCKET to be set; otherwise it silently switches to the paste-the-code flow.
         // MIR_SOCKET is read by nothing else, so it is the one set, for the login command only.
+        // www.google.com: some Google sign-ins load reCAPTCHA from it.
         login_domains: &[
             "accounts.google.com",
+            "www.google.com",
             "*.gstatic.com",
             "*.googleusercontent.com",
         ],
@@ -279,7 +281,11 @@ pub const APPS: &[App] = &[
         no_write_back_exit_codes: &[7],
         required_env: &["APL_MASTER_KEY"],
         run_timeout_secs: None,
-        login_domains: &["accounts.google.com", "login.microsoftonline.com"],
+        login_domains: &[
+            "accounts.google.com",
+            "www.google.com",
+            "login.microsoftonline.com",
+        ],
         login_env: &[],
         configure: Configure::Files,
     },
@@ -368,7 +374,11 @@ mod tests {
         let apl = get("apl").unwrap();
         assert_eq!(
             apl.login_domains,
-            &["accounts.google.com", "login.microsoftonline.com"]
+            &[
+                "accounts.google.com",
+                "www.google.com",
+                "login.microsoftonline.com"
+            ]
         );
         assert!(get("kubectl").unwrap().login_domains.is_empty());
     }

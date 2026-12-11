@@ -2385,6 +2385,65 @@ fn t25_login_exposure_flags() {
     assert!(a.contains("\n--listen\n127.0.0.1:8790"), "{a}");
     let a = args(&[("CARRY_LOGIN_EXPOSE", "cloudflare")]);
     assert!(a.contains("\n--expose\ncloudflare"), "{a}");
+    // --allow-domain extends the list for this login only
+    let o = h.run(
+        &[
+            "--json",
+            "app",
+            "configure",
+            "alice",
+            "gh",
+            "--login",
+            "--allow-domain",
+            "sso.example.com",
+            "--allow-domain",
+            "idp.example.org",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(last_envelope(&o)["ok"], true);
+    let a = std::fs::read_to_string(h.path("xb.args")).unwrap();
+    assert!(
+        a.contains("\n--allow-domains\ngithub.com,*.github.com,*.githubassets.com,*.githubusercontent.com,sso.example.com,idp.example.org\n"),
+        "{a}"
+    );
+    args(&[]);
+    let a = std::fs::read_to_string(h.path("xb.args")).unwrap();
+    assert!(!a.contains("example"), "an extra domain was kept: {a}");
+    for bad in [
+        "*.example.com",
+        "https://sso.example.com",
+        "10.0.0.1",
+        "sso.example.com:443",
+    ] {
+        let _ = std::fs::remove_file(h.path("xb.args"));
+        let (code, ecode) = h.err(
+            &[
+                "app",
+                "configure",
+                "alice",
+                "gh",
+                "--login",
+                "--allow-domain",
+                bad,
+            ],
+            None,
+            &[],
+        );
+        assert_eq!((code, ecode.as_str()), (2, "usage"), "{bad}");
+        assert!(!h.path("xb.args").exists(), "{bad}: the browser ran");
+    }
+    // without --login they are a usage error, and nothing is stored
+    for extra in [
+        ["--allow-domain", "sso.example.com"],
+        ["--run-timeout", "5s"],
+    ] {
+        let mut a = vec!["app", "configure", "alice", "gh", "--stdin"];
+        a.extend(extra);
+        let (code, ecode) = h.err(&a, Some(b"x"), &[]);
+        assert_eq!((code, ecode.as_str()), (2, "usage"), "{extra:?}");
+    }
     for bad in [
         vec![
             ("CARRY_LOGIN_PUBLIC_URL", "https://login.example.test"),

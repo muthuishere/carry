@@ -102,9 +102,16 @@ Compiled into the binary (`src/catalog.rs`). For each app it records:
 | gh | `GH_CONFIG_DIR` | no | none (a PAT cannot be revoked by the CLI) | `github.com`, `*.github.com`, `*.githubassets.com`, `*.githubusercontent.com`: **unverified** |
 | aws | `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE` | no | none | `*.awsapps.com`, `*.amazonaws.com`, `*.signin.aws`, `*.awsstatic.com`: **unverified** |
 | az | `AZURE_CONFIG_DIR` (token cache encryption pinned off) | yes | none | `microsoft.com`, `*.microsoft.com`, `*.microsoftonline.com`, `login.live.com`, `*.msauth.net`, `*.msftauth.net`: **unverified** |
-| gcloud | `CLOUDSDK_CONFIG` | no | `gcloud auth revoke --all` | `accounts.google.com`, `*.gstatic.com`, `*.googleusercontent.com`: **unverified** |
+| gcloud | `CLOUDSDK_CONFIG` | no | `gcloud auth revoke --all` | `accounts.google.com`, `www.google.com`, `*.gstatic.com`, `*.googleusercontent.com`: **unverified** |
 | kubectl | `KUBECONFIG` | yes (OIDC) | none | none (no browser login) |
-| apl | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APL_STATELESS=1`, stored `APL_MASTER_KEY` | yes | `apl logout <account> --yes` | `accounts.google.com`, `login.microsoftonline.com`: **unverified** |
+| apl | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APL_STATELESS=1`, stored `APL_MASTER_KEY` | yes | `apl logout <account> --yes` | `accounts.google.com`, `www.google.com`, `login.microsoftonline.com`: **unverified** |
+
+The browser applies the list to every connection the sign-in page makes, assets included, not
+only to page loads. `*.name` matches subdomains of `name`, never `name` itself, so an entry
+that needs the bare name lists it too (`github.com`, `microsoft.com`); the other wildcard
+entries are only ever reached on a subdomain. `--allow-domain <host>` (repeatable) adds a host
+for one login only, such as a company's own sign-in server for federated sign-in (ADFS, Okta,
+SAML); it is never stored. It takes plain host names: no wildcard, no scheme, no IP address.
 
 **Unverified** means no real login has been run through carry with that list; it is a best guess
 at the hosts each sign-in page loads, and stays marked until one has.

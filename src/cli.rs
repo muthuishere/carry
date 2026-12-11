@@ -168,6 +168,9 @@ pub enum AppCmd {
         /// Give up on the login after this long (default: the catalog's run timeout, else 30m)
         #[arg(long, value_parser = parse_run_timeout, requires = "login")]
         run_timeout: Option<std::time::Duration>,
+        /// Also allow this host for this login only (repeatable), e.g. a company sign-in server
+        #[arg(long = "allow-domain", value_name = "HOST", requires = "login")]
+        allow_domain: Vec<String>,
     },
     /// Live health check: ready | needs_login | expired
     Status { user: String, app: Option<String> },
@@ -685,10 +688,17 @@ async fn dispatch(cli: Cli) -> Result<Outcome> {
                 stdin,
                 login,
                 run_timeout,
+                allow_domain,
             } => {
+                if !login && (run_timeout.is_some() || !allow_domain.is_empty()) {
+                    return Err(CarryError::Usage(
+                        "--run-timeout and --allow-domain go with --login".into(),
+                    ));
+                }
                 if login {
                     return Ok(Outcome::Json(
-                        crate::users::configure_login(&s, &user, &app, run_timeout).await?,
+                        crate::users::configure_login(&s, &user, &app, run_timeout, &allow_domain)
+                            .await?,
                     ));
                 }
                 if !stdin {

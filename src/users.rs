@@ -1123,6 +1123,23 @@ fn login_url_allowed(u: &str, domains: &[&str]) -> Option<String> {
     ok.then(|| p.to_string())
 }
 
+/// A plain DNS host name, lower case: labels of letters, digits and inner dashes, at least two,
+/// not all digits at the end (no IP address), no wildcard, scheme, port or path.
+fn host_name_ok(h: &str) -> bool {
+    let labels: Vec<&str> = h.split('.').collect();
+    h.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        && !labels.last().unwrap().bytes().all(|b| b.is_ascii_digit())
+}
+
 /// A one-time code is shown to the person, so only a short code of letters, digits and dashes
 /// is passed on.
 fn user_code_ok(c: &str) -> bool {
@@ -1183,6 +1200,7 @@ pub async fn configure_login(
     id: &str,
     spec: &str,
     run_timeout: Option<Duration>,
+    extra_domains: &[String],
 ) -> Result<Value> {
     let (app, acct_name) = parse_app(spec)?;
     let login = match (app.login, app.login_domains.is_empty()) {
@@ -1195,6 +1213,16 @@ pub async fn configure_login(
         }
     };
     let exposure = login_exposure()?;
+    // The catalog's login domains plus --allow-domain hosts, for this login only.
+    let mut domains: Vec<&str> = app.login_domains.to_vec();
+    for h in extra_domains {
+        if !host_name_ok(h) {
+            return Err(CarryError::Usage(format!(
+                "--allow-domain takes a plain host name such as sso.example.com, not '{h}'"
+            )));
+        }
+        domains.push(h);
+    }
     let uc = open_user(s, id).await?;
     let a = account(&uc, app, &acct_name);
     // Stored env (apl's master key, say) carries over to a re-login of an existing account.
@@ -1233,7 +1261,7 @@ pub async fn configure_login(
         "run".into(),
         "--json".into(),
         "--allow-domains".into(),
-        app.login_domains.join(","),
+        domains.join(","),
         "--max-sessions".into(),
         max_sessions,
     ];
@@ -1254,7 +1282,7 @@ pub async fn configure_login(
     let mut end = LoginEnd::default();
     let mut on_line =
         |line: String, end: &mut LoginEnd, ctl: &mut Option<std::sync::mpsc::Sender<String>>| {
-            match login_line(&line, end, app.login_domains) {
+            match login_line(&line, end, &domains) {
                 Some(LoginLine::Show(v)) => {
                     use std::io::Write as _;
                     let mut o = std::io::stdout().lock();
@@ -2377,6 +2405,23 @@ mod tests {
             "github.com/login/device",
         ] {
             assert_eq!(ok(bad), None, "{bad}");
+        }
+        for good in ["sso.example.com", "adfs.corp-1.example.co.uk"] {
+            assert!(host_name_ok(good), "{good}");
+        }
+        for bad in [
+            "*.example.com",
+            "https://sso.example.com",
+            "sso.example.com/x",
+            "sso.example.com:443",
+            "SSO.example.com",
+            "10.0.0.1",
+            "localhost",
+            "-a.example.com",
+            "a..example.com",
+            "",
+        ] {
+            assert!(!host_name_ok(bad), "{bad}");
         }
         // `*.name` is a subdomain, never the bare name
         assert_eq!(login_url_allowed("https://githubassets.com/", gh), None);
