@@ -4,7 +4,7 @@ Wrappers and scripts depend on this file. Changing it is a breaking change.
 
 ## Global flags
 `--profile <name>`, `--repo s3://bucket/prefix`, `--endpoint <url>`, `--region <r>`, `--json`, `--timeout <secs>` (default 30).
-Env: `CARRY_PROFILE`, `CARRY_TIMEOUT`, `CARRY_REPO`, `CARRY_S3_ENDPOINT`, `CARRY_S3_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `CARRY_KEY` (base64 32 bytes) or `CARRY_KEY_FILE`, `CARRY_CONFIG`, `CARRY_ROOT` (default `/carry`), `CARRY_STATE` (state name used by `run`), `CARRY_TOOL_PUBKEY`, `CARRY_TOOL_SIGNING_KEY` / `CARRY_TOOL_SIGNING_KEY_FILE`, `CARRY_POLL_SECS` (default 30), `CARRY_RESTORE_BUDGET_MS` (default 2000), `CARRY_RELOAD_SIGNAL` (e.g. `HUP`), `CARRY_NO_ENCRYPTION=1` (tests only).
+Env: `CARRY_PROFILE`, `CARRY_TIMEOUT`, `CARRY_REPO`, `CARRY_S3_ENDPOINT`, `CARRY_S3_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `CARRY_KEY` (base64 32 bytes) or `CARRY_KEY_FILE`, `CARRY_CONFIG`, `CARRY_ROOT` (default `/carry`), `CARRY_STATE` (state name used by `run`), `CARRY_TOOL_PUBKEY`, `CARRY_TOOL_SIGNING_KEY` / `CARRY_TOOL_SIGNING_KEY_FILE`, `CARRY_POLL_SECS` (default 30), `CARRY_RESTORE_BUDGET_MS` (default 2000), `CARRY_RELOAD_SIGNAL` (e.g. `HUP`), `CARRY_NO_ENCRYPTION=1` (tests only), `CARRY_EXEC_DIR` (where `exec` makes its private dirs; default `/dev/shm`, else the temp dir), `CARRY_CRED_KEEP` (versions kept per credential state, 1..=10, default 2).
 Precedence: flag > env > profile > default. No command ever prompts.
 
 `run` strips `CARRY_KEY`, `CARRY_KEY_FILE`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `CARRY_TOOL_SIGNING_KEY` and `CARRY_TOOL_SIGNING_KEY_FILE` from the app's environment. Tool launchers (children of the app) still reach the repo through `<root>/.launcher.env`: a `KEY=value` file (mode 0600, owned by the user running carry) holding `CARRY_REPO`, `CARRY_S3_ENDPOINT`, `CARRY_S3_REGION`, the AWS credentials, `CARRY_KEY` and `CARRY_TOOL_PUBKEY`; the app gets `CARRY_LAUNCHER_ENV=<root>/.launcher.env`. When `CARRY_LAUNCHER_ENV` is set, carry reads that file after the real env and before the profile (flag > env > launcher file > profile > default); the file is ignored unless it is a regular file owned by the current user with no group/other permissions. Note that the app runs as the same user and can read the file: this keeps secrets out of `/proc/<pid>/environ`, crash dumps and child processes that log their env, not out of a hostile app.
@@ -51,5 +51,13 @@ A state path is `<state>:<absolute path>`, e.g. `web-1:/etc/app.yaml`.
 | `tool ls [name]` | `{"tools": [{"name": str, "versions": [str], "channels": {c: ver}}]}` |
 | `tool add <state> <name>[@ver] [--channel c] [--prefetch] [--required]` / `tool rm <state> <name>` | `{"state": str, "version": int, "tool": str}` |
 | `tool keygen` | `{"public_key": str, "private_key_file": str}` (writes key file, never prints private key) |
+| `user create <id>` | `{"user": str, "created": bool}` (idempotent) |
+| `user ls` | `{"users": [str]}` |
+| `user rm <id>` | `{"user": str, "deleted": int}` (every object under the user's prefix, history included) |
+| `app ls <id>` | `{"user": str, "apps": [{"app": str, "account": str, "version": int}], "catalog": [{"app": str, "tool": str, "browser_login": bool, "revoke": bool, "rotates": bool}]}` |
+| `app configure <id> <app>[@account] --stdin` | `{"user": str, "app": str, "account": str, "version": int}`; stdin is a token or JSON, never echoed; without `--stdin` or with empty stdin: `usage` |
+| `app status <id> [<app>[@account]]` | `{"user": str, "apps": [{"app": str, "account": str, "status": "ready"|"needs_login"|"expired"|"unknown", "reason"?: str}]}` |
+| `app rm <id> <app>[@account] [--force]` | `{"user": str, "app": str, "account": str, "revoke": "revoked"|"unsupported"|"failed", "deleted": int}`; a failed revoke without `--force` is `refused` and deletes nothing |
+| `exec <id> <app>[@account] -- <args...>` | without `--json`: the tool's own stdio, exit code = the tool's (like `run`); with `--json`: `{"user": str, "app": str, "account": str, "exit_code": int, "stdout": str, "stderr": str, "written_back": bool, "version": int|null}`, exit 0 |
 | `profile list` | `{"current": str|null, "profiles": [str]}` |
 | `profile use <name>` / `profile current` | `{"current": str}` |
