@@ -151,7 +151,6 @@ each with a read-only command. Run on macOS (arm64), 2026-12-11:
 | az | 2.87.0 | yes (`azureProfile.json`) | once: the first run creates az's own `config` |
 | gcloud | 571.0.0 | yes (it reports `CLOUDSDK_CONFIG` as its config dir) | never |
 | kubectl | v1.33.9 | yes (`KUBECONFIG`) | never |
-| apl | v0.7.0-22 (local build) | not checked: this build has no stateless mode | |
 
 What the check changed:
 
@@ -240,7 +239,7 @@ choose the binary that receives a user's credentials.
    - Blobs are uploaded only while the lease is held, and only after checking under the lease
      that the user key and the account HEAD still exist. A write-back racing `user rm` or
      `app rm` therefore writes nothing and fails `not_found`.
-   - Not after an exit code the catalog lists (apl's 4).
+   - Not after an exit code the catalog lists (apl's 7).
 7. Prune (below), release the lease.
 
 ### carry killed mid-run
@@ -415,8 +414,8 @@ timeout, escrow to X25519 recipients, the login seam, network-blocked probes. St
   master key stored first; kubectl has no browser login.
 - **Dial-outs under exec.** az's version check and gcloud's GCE probe (see the network-blocked
   check) also run under `carry exec`; the catalog does not turn them off yet.
-- **apl.** The entry follows apl's stateless-mode contract and is tested against a fake apl. The
-  installed apl build predates that mode, so the entry is unverified against a real binary, and
-  its `XDG_DATA_HOME` may hold large non-credential data that needs an ignore list.
+- **apl.** The entry follows apl's interface (the env names and exit codes above) and is tested
+  against a fake apl, not a real binary. Its `XDG_DATA_HOME` may hold large non-credential data
+  that needs an ignore list.
 - **Still deferred:** the signed catalog override, the device-flow / PKCE fake provider, wiring
   exec to the signed tool store, and the bundle kind.
