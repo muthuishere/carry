@@ -122,7 +122,7 @@ at the hosts each sign-in page loads, and stays marked until one has.
 
 Two per-app rules beyond paths:
 
-- **No write-back on some exit codes.** apl exits 4 when its own store failed (it could not
+- **No write-back on some exit codes.** apl exits 7 when its own store failed (it could not
   read it, or could not save a refreshed token). What it left on disk is then not trustworthy,
   so carry never writes that run back. After any other exit code carry writes back if the dir
   changed, failures included: a run can refresh and save a token and still fail later.
@@ -257,7 +257,7 @@ Token-loss window: a lease held by the killed run expires after 15 s. If the too
 refreshed a rotating token at the provider, that new token died with the exec dir; the bucket
 still holds the old one, which the provider now rejects. The next run fails auth, and
 `app status` reports `expired` (or `needs_login`) until the account is configured again.
-Non-rotating apps lose nothing. The same holds when apl exits 4 after its provider rotated.
+Non-rotating apps lose nothing. The same holds when apl exits 7 after its provider rotated.
 
 ## Retention
 
@@ -300,10 +300,16 @@ purged by anyone before retention ends; do not use one for credentials.
 browser (`CARRY_LOGIN_BROWSER`, else `xbrowser` on PATH):
 
 ```text
-<browser> run --json --allow-domains <login_domains> --max-sessions <N> -- <tool> <login args>
+<browser> run --json --allow-domains <login_domains> --max-sessions <N> [--listen <addr>]
+          [--public-url <url> | --expose <name>] -- [env <login_env>] <tool> <login args>
 ```
 
-`N` is `CARRY_LOGIN_MAX_SESSIONS` (default 4). The command runs in a fresh private exec dir with
+`N` is `CARRY_LOGIN_MAX_SESSIONS` (default 4). By default the link points at the browser's
+loopback address. `CARRY_LOGIN_PUBLIC_URL` (an http(s) base URL, passed as `--public-url`) or
+`CARRY_LOGIN_EXPOSE` (an exposer name such as `cloudflare`, passed as `--expose`), not both,
+point it elsewhere. `CARRY_LOGIN_LISTEN` (`address:port`, passed as `--listen`) fixes the address
+the browser listens on, which a tunnel behind `--public-url` needs. A bad value is `usage`,
+before anything runs. The command runs in a fresh private exec dir with
 the same env rules as `exec` (sandbox HOME, the app's config vars; on a re-login, the account's
 stored secret env). The browser is spawned from the dedicated per-run thread (exec step 4) and
 runs under the run timeout (`--run-timeout`, else the catalog's, else 30 min).
@@ -315,11 +321,23 @@ envelope:
 
 ```text
 {"event":"link","url":"https://...","expires_at":"...","session":"..."}
+{"event":"user_code","code":"ABCD-1234"}
 {"ok":true,"result":{"user":"alice","app":"gh","account":"work","version":1,"login":true}}
 ```
 
-With `--json` this is the one command whose stdout has more than one line: link lines first, the
-envelope last. The browser's stderr is drained and never printed.
+A `user_code` line carries the one-time code of a device-code login, which the person types on
+the provider's page; only a code of letters, digits and dashes (at most 64) is passed on.
+
+With `--json` this is the one command whose stdout has more than one line: link and code lines
+first, the envelope last. The browser's stderr is drained and never printed.
+
+carry also controls the run: the browser's stdin is a pipe from carry, not `/dev/null`, and
+carry closes it once the terminal line arrives. Some login commands print their URL instead of
+opening a browser (gh with prompts disabled does), and the browser reports such a URL as a
+`url_from_output` warning. carry asks the browser to open it (`{"cmd":"open","url":...}`, one
+line) only if it is https, has no user info and its host is one of the app's login domains,
+and only once per URL. Any other URL is left alone. The URL is read from the warning's `url`
+field, or else from its message, which today is the only place it appears.
 
 The login counts only if the browser reported success and exited 0 within the run timeout. carry
 then snapshots the config dir (exec step 5), refuses an empty one (`invalid`), and stores it. A

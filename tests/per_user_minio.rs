@@ -140,6 +140,25 @@ error)
 closed)
   "$@" >/dev/null 2>&1   # credentials written, but the browser timed out: not stored
   ev closed ',"reason":"fake_timeout","code":124,"signal":null'; exit 124;;
+ctl|ctlerr)
+  # a login command that prints its URL instead of opening a browser: carry, as the controller,
+  # must ask to open the allowed one only, then close stdin after the terminal line
+  m='; send {\"cmd\":\"open\",\"url\":...} to open it"'
+  ev warning ',"code":"other","message":"child printed https://github.com/other'"$m"
+  ev warning ',"code":"url_from_output","message":"child printed https://evil.example.test/login/device'"$m"
+  ev warning ',"code":"url_from_output","message":"child printed https://github.com.evil.example.test/login/device'"$m"
+  ev warning ',"code":"url_from_output","message":"child printed https://github.com/login/device'"$m"
+  IFS= read -r l; printf '%s\n' "$l" > "$here/../xb.stdin"
+  ev user_code ',"code":"FAKE-1234","extra":"dropped"'
+  ev user_code ',"code":"<b>FAKE</b>"'
+  "$@" >/dev/null 2>&1; rc=$?
+  if [ "$mode" = ctlerr ]; then
+    ev error ',"code":"fake_failure","message":"fake"'; ev closed ',"reason":"error","code":125,"signal":null'; rc=125
+  else
+    ev done ',"code":0'
+  fi
+  cat >> "$here/../xb.stdin"; echo EOF >> "$here/../xb.stdin"
+  exit $rc;;
 lie)
   ev done ',"code":0'; exit 0;;
 hang)
@@ -153,7 +172,7 @@ exit 2
 /// Fake apl in its stateless mode: refuses to start without APL_STATELESS=1, an
 /// APL_MASTER_KEY and absolute XDG dirs; keeps a rotating refresh token in
 /// $XDG_DATA_HOME/apl/token. `netfail` saves a refreshed token then fails (exit 3);
-/// `storefail` cannot save it (exit 4, the code carry must not write back).
+/// `storefail` cannot save it (exit 7, the code carry must not write back).
 const FAKE_APL: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 if [ "$APL_STATELESS" != "1" ] || [ -z "$APL_MASTER_KEY" ]; then
@@ -178,7 +197,7 @@ netfail)
 storefail)
   # the token was refreshed but could not be saved: what is on disk is not trustworthy
   new=$(refresh) || exit 2
-  printf 'partial-' > "$tok"; echo '{"ok":false,"error":{"code":"store"}}'; exit 4;;
+  printf 'partial-' > "$tok"; echo '{"ok":false,"error":{"code":"store"}}'; exit 7;;
 show) cat "$tok"; exit 0;;
 login) mkdir -p "$XDG_DATA_HOME/apl"; printf 'fake-apl-login-token' > "$tok"; exit 0;;
 env)
@@ -1461,7 +1480,7 @@ fn t12_concurrent_non_rotating_execs_merge_disjoint_changes() {
 /// apl in its stateless mode: APL_STATELESS=1, absolute XDG dirs in the exec dir and
 /// APL_MASTER_KEY reach it; configure refuses without the key; two overlapping execs on
 /// one rotating account both refresh (the lease spans restore to write-back); exit 3
-/// (network) is written back, exit 4 (store) is not.
+/// (network) is written back, exit 7 (store) is not.
 #[test]
 fn t13_apl_stateless_overlapping_execs_and_exit_codes() {
     let Some(h) = H::new("t13") else { return };
@@ -1532,9 +1551,9 @@ fn t13_apl_stateless_overlapping_execs_and_exit_codes() {
         "the token saved by the exit-3 run is not the live one"
     );
     assert_eq!(h.version("alice", "apl", "default"), Some(5));
-    // exit 4 (store): the refreshed token could not be saved; nothing written back
+    // exit 7 (store): the refreshed token could not be saved; nothing written back
     let r = h.exec_json("alice", "apl", &["storefail"]);
-    assert_eq!(r["exit_code"], 4);
+    assert_eq!(r["exit_code"], 7);
     assert_eq!(r["written_back"], false);
     assert_eq!(r["version"], Value::Null);
     assert_eq!(h.version("alice", "apl", "default"), Some(5));
@@ -2267,4 +2286,118 @@ fn t23_escrow_recipient_opens_users_alone_and_read_only() {
     assert_eq!(h.err(&["user", "create", "carol"], None, &[]).1, "invalid");
     h.raw_put("config", cfg);
     h.ok(&["user", "create", "carol"], None);
+}
+
+/// carry as the browser's controller: a login command that prints its URL (instead of opening
+/// a browser) gets that URL opened, but only for a login-domain host; the one-time code is
+/// passed on; stdin is closed after the terminal line; an error stores nothing.
+#[test]
+fn t24_login_controller_opens_only_login_domains() {
+    let Some(h) = H::new("t24") else { return };
+    h.ok(&["user", "create", "alice"], None);
+    let stdin_log = h.path("xb.stdin");
+    for (mode, spec, acct) in [("ctl", "gh", "default"), ("ctlerr", "gh@err", "err")] {
+        xb_mode(&h, mode);
+        let _ = std::fs::remove_file(&stdin_log);
+        let o = h.run(
+            &[
+                "--json",
+                "app",
+                "configure",
+                "alice",
+                spec,
+                "--login",
+                "--run-timeout",
+                "20s",
+            ],
+            None,
+            &[],
+        );
+        let v = last_envelope(&o);
+        // exactly one command was sent, for the allowed host, then the pipe was closed
+        let sent = std::fs::read_to_string(&stdin_log).unwrap();
+        let lines: Vec<&str> = sent.lines().collect();
+        assert_eq!(
+            lines.last(),
+            Some(&"EOF"),
+            "{mode}: stdin not closed: {sent}"
+        );
+        let cmds: Vec<Value> = lines[..lines.len() - 1]
+            .iter()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            cmds,
+            vec![json!({"cmd": "open", "url": "https://github.com/login/device"})],
+            "{mode}"
+        );
+        let out = String::from_utf8_lossy(&o.stdout);
+        let codes: Vec<Value> = out
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|l| l["event"] == "user_code")
+            .collect();
+        assert_eq!(
+            codes,
+            vec![json!({"event": "user_code", "code": "FAKE-1234"})],
+            "{mode}: {out}"
+        );
+        if mode == "ctl" {
+            assert_eq!(v["ok"], true, "{v}");
+            assert!(!account_keys(&h, "alice", "gh", acct).is_empty());
+        } else {
+            assert_eq!(v["error"]["code"], "refused", "{v}");
+            assert!(
+                account_keys(&h, "alice", "gh", acct).is_empty(),
+                "an error stored something"
+            );
+        }
+    }
+}
+
+/// Where the login link points comes from carry's env: none set is a loopback link (no flags);
+/// a public URL or an exposer (not both) and a listen address reach the browser before `--`.
+#[test]
+fn t25_login_exposure_flags() {
+    let Some(h) = H::new("t25") else { return };
+    h.ok(&["user", "create", "alice"], None);
+    xb_mode(&h, "ok");
+    let login = ["--json", "app", "configure", "alice", "gh", "--login"];
+    let args = |extra: &[(&str, &str)]| {
+        let o = h.run(&login, None, extra);
+        assert_eq!(last_envelope(&o)["ok"], true, "{extra:?}");
+        let a = std::fs::read_to_string(h.path("xb.args")).unwrap();
+        a.split("\n--\n").next().unwrap().to_string()
+    };
+    let a = args(&[]);
+    for f in ["--public-url", "--expose", "--listen"] {
+        assert!(!a.contains(f), "{a}");
+    }
+    let a = args(&[
+        ("CARRY_LOGIN_PUBLIC_URL", "https://login.example.test"),
+        ("CARRY_LOGIN_LISTEN", "127.0.0.1:8790"),
+    ]);
+    assert!(
+        a.contains("\n--public-url\nhttps://login.example.test"),
+        "{a}"
+    );
+    assert!(a.contains("\n--listen\n127.0.0.1:8790"), "{a}");
+    let a = args(&[("CARRY_LOGIN_EXPOSE", "cloudflare")]);
+    assert!(a.contains("\n--expose\ncloudflare"), "{a}");
+    for bad in [
+        vec![
+            ("CARRY_LOGIN_PUBLIC_URL", "https://login.example.test"),
+            ("CARRY_LOGIN_EXPOSE", "cloudflare"),
+        ],
+        vec![("CARRY_LOGIN_PUBLIC_URL", "ftp://login.example.test")],
+        vec![("CARRY_LOGIN_PUBLIC_URL", "https://login.example.test/?t=1")],
+        vec![("CARRY_LOGIN_EXPOSE", "Cloud flare")],
+        vec![("CARRY_LOGIN_LISTEN", "localhost")],
+    ] {
+        let _ = std::fs::remove_file(h.path("xb.args"));
+        let (code, ecode) = h.err(&login[1..], None, &bad);
+        assert_eq!((code, ecode.as_str()), (2, "usage"), "{bad:?}");
+        assert!(!h.path("xb.args").exists(), "{bad:?}: the browser ran");
+    }
 }

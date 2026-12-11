@@ -1025,6 +1025,55 @@ fn login_browser() -> String {
         .unwrap_or_else(|| "xbrowser".into())
 }
 
+/// Where the login link points: `--listen` (CARRY_LOGIN_LISTEN), and `--public-url`
+/// (CARRY_LOGIN_PUBLIC_URL) or `--expose` (CARRY_LOGIN_EXPOSE), passed on when set. None
+/// set: a loopback link.
+fn login_exposure() -> Result<Vec<String>> {
+    let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let mut a = Vec::new();
+    if let Some(l) = get("CARRY_LOGIN_LISTEN") {
+        if l.parse::<std::net::SocketAddr>().is_err() {
+            return Err(CarryError::Usage(
+                "CARRY_LOGIN_LISTEN must be an address:port, e.g. 127.0.0.1:8790".into(),
+            ));
+        }
+        a.extend(["--listen".into(), l]);
+    }
+    match (get("CARRY_LOGIN_PUBLIC_URL"), get("CARRY_LOGIN_EXPOSE")) {
+        (Some(_), Some(_)) => {
+            return Err(CarryError::Usage(
+                "set CARRY_LOGIN_PUBLIC_URL or CARRY_LOGIN_EXPOSE, not both".into(),
+            ))
+        }
+        (Some(u), None) => {
+            let ok = reqwest::Url::parse(&u).is_ok_and(|p| {
+                matches!(p.scheme(), "https" | "http")
+                    && p.host().is_some()
+                    && p.username().is_empty()
+                    && p.password().is_none()
+                    && p.query().is_none()
+                    && p.fragment().is_none()
+            });
+            if !ok {
+                return Err(CarryError::Usage(
+                    "CARRY_LOGIN_PUBLIC_URL must be an http(s) base URL".into(),
+                ));
+            }
+            a.extend(["--public-url".into(), u]);
+        }
+        (None, Some(e)) => {
+            if !e.bytes().all(|b| b.is_ascii_lowercase()) {
+                return Err(CarryError::Usage(
+                    "CARRY_LOGIN_EXPOSE takes the browser's exposer name, e.g. cloudflare".into(),
+                ));
+            }
+            a.extend(["--expose".into(), e]);
+        }
+        (None, None) => {}
+    }
+    Ok(a)
+}
+
 /// How a login run ended, from the browser's terminal line.
 #[derive(Debug, Default)]
 struct LoginEnd {
@@ -1033,15 +1082,69 @@ struct LoginEnd {
     error: Option<String>,
 }
 
-/// One line from the login browser. Untrusted: only the fields carry needs are read, and a
-/// link is re-serialised from those (never passed through). Unknown events are ignored.
-fn login_line(line: &str, end: &mut LoginEnd) -> Option<Value> {
+/// What carry does with one line from the login browser.
+#[derive(Debug, PartialEq)]
+enum LoginLine {
+    /// Print this (rebuilt) line on carry's stdout.
+    Show(Value),
+    /// Ask the browser to open this URL (already checked against the login domains).
+    Open(String),
+}
+
+/// The URL in a `url_from_output` warning: its `url` field if it has one, else the URL in the
+/// message ("child printed <url>; send ..."), which is followed by a `;` that is not part of it.
+fn printed_url(v: &Value) -> Option<String> {
+    if let Some(u) = v.get("url").and_then(Value::as_str) {
+        return Some(u.to_string());
+    }
+    let msg = v.get("message").and_then(Value::as_str)?;
+    let rest = &msg[msg.find("https://")?..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '\u{1b}'))
+        .unwrap_or(rest.len());
+    let u = &rest[..end];
+    Some(u.strip_suffix(';').unwrap_or(u).to_string())
+}
+
+/// An https URL with no user info whose host is one of the app's login domains (`*.name`:
+/// a subdomain of name, not name itself). Returns the URL as parsed, which is what is sent.
+fn login_url_allowed(u: &str, domains: &[&str]) -> Option<String> {
+    let p = reqwest::Url::parse(u).ok()?;
+    if p.scheme() != "https" || !p.username().is_empty() || p.password().is_some() {
+        return None;
+    }
+    let host = p.domain()?.to_ascii_lowercase();
+    let ok = domains.iter().any(|d| match d.strip_prefix("*.") {
+        Some(base) => host
+            .strip_suffix(base)
+            .is_some_and(|sub| sub.len() > 1 && sub.ends_with('.')),
+        None => host == *d,
+    });
+    ok.then(|| p.to_string())
+}
+
+/// A one-time code is shown to the person, so only a short code of letters, digits and dashes
+/// is passed on.
+fn user_code_ok(c: &str) -> bool {
+    !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// One line from the login browser. Untrusted: only the fields carry needs are read, and what
+/// is shown is rebuilt from those (never passed through). Unknown events are ignored.
+fn login_line(line: &str, end: &mut LoginEnd, domains: &[&str]) -> Option<LoginLine> {
     let v: Value = serde_json::from_str(line).ok()?;
     if v.get("v").and_then(Value::as_u64) != Some(1) {
         return None;
     }
     let str_of = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     match v.get("event").and_then(Value::as_str)? {
+        "warning" if str_of("code").as_deref() == Some("url_from_output") => {
+            login_url_allowed(&printed_url(&v)?, domains).map(LoginLine::Open)
+        }
+        "user_code" => {
+            let c = str_of("code").filter(|c| user_code_ok(c))?;
+            Some(LoginLine::Show(json!({"event": "user_code", "code": c})))
+        }
         "link" => {
             let url = str_of("url")?;
             if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -1053,7 +1156,7 @@ fn login_line(line: &str, end: &mut LoginEnd) -> Option<Value> {
                     out[k] = json!(s);
                 }
             }
-            Some(out)
+            Some(LoginLine::Show(out))
         }
         "error" => {
             end.error = str_of("code");
@@ -1091,6 +1194,7 @@ pub async fn configure_login(
             )))
         }
     };
+    let exposure = login_exposure()?;
     let uc = open_user(s, id).await?;
     let a = account(&uc, app, &acct_name);
     // Stored env (apl's master key, say) carries over to a re-login of an existing account.
@@ -1132,8 +1236,9 @@ pub async fn configure_login(
         app.login_domains.join(","),
         "--max-sessions".into(),
         max_sessions,
-        "--".into(),
     ];
+    args.extend(exposure);
+    args.push("--".into());
     if !app.login_env.is_empty() {
         args.push("env".into());
         args.extend(app.login_env.iter().map(|(k, v)| format!("{k}={v}")));
@@ -1141,28 +1246,50 @@ pub async fn configure_login(
     args.push(app.tool.into());
     args.extend(login.iter().map(|x| x.replace("{account}", &acct_name)));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    // carry is the browser's controller: its stdin is a pipe carry writes commands to, closed
+    // once the terminal line arrives (and on every return, when ctl is dropped).
+    let (ctl_tx, ctl_rx) = std::sync::mpsc::channel::<String>();
+    let mut ctl = Some(ctl_tx);
+    let mut opened = BTreeSet::new();
     let mut end = LoginEnd::default();
-    let emit = |line: String, end: &mut LoginEnd| {
-        if let Some(v) = login_line(&line, end) {
-            use std::io::Write as _;
-            let mut o = std::io::stdout().lock();
-            let _ = writeln!(o, "{v}");
-            let _ = o.flush();
-        }
-    };
+    let mut on_line =
+        |line: String, end: &mut LoginEnd, ctl: &mut Option<std::sync::mpsc::Sender<String>>| {
+            match login_line(&line, end, app.login_domains) {
+                Some(LoginLine::Show(v)) => {
+                    use std::io::Write as _;
+                    let mut o = std::io::stdout().lock();
+                    let _ = writeln!(o, "{v}");
+                    let _ = o.flush();
+                }
+                // A URL the login command printed instead of opening a browser: opened only if
+                // its host is a login domain, and only once.
+                Some(LoginLine::Open(u)) => {
+                    if let Some(c) = ctl.as_ref() {
+                        if opened.insert(u.clone()) {
+                            let _ = c.send(json!({"cmd": "open", "url": u}).to_string());
+                        }
+                    }
+                }
+                None => {}
+            }
+            if end.done || end.reason.is_some() {
+                *ctl = None;
+            }
+        };
     let rt = run_timeout_for(app, run_timeout);
     let browser = login_browser();
-    let run = spawn_wait(&browser, &args, &env, true, rt, Some(tx));
+    let run = spawn_wait(&browser, &args, &env, true, rt, Some(tx), Some(ctl_rx));
     tokio::pin!(run);
     let co = loop {
         tokio::select! {
-            Some(l) = rx.recv() => emit(l, &mut end),
+            Some(l) = rx.recv() => on_line(l, &mut end, &mut ctl),
             r = &mut run => break r,
         }
     };
     while let Ok(l) = rx.try_recv() {
-        emit(l, &mut end);
+        on_line(l, &mut end, &mut ctl);
     }
+    drop(ctl);
     let co = co?;
     if co.timed_out || !end.done || co.code != 0 {
         drop(dir);
@@ -1617,7 +1744,7 @@ async fn run_locked(
 ) -> Result<SandboxOut> {
     let (head, etag, base, dir) = restore_into(a).await?;
     let env = child_env(a.app, dir.path(), &base.env, std::env::vars());
-    let co = spawn_wait(a.app.tool, args, &env, capture, run_timeout, None).await?;
+    let co = spawn_wait(a.app.tool, args, &env, capture, run_timeout, None, None).await?;
     let (exit_code, stdout, stderr, timed_out, killed) =
         (co.code, co.stdout, co.stderr, co.timed_out, co.killed);
     if killed {
@@ -1829,6 +1956,7 @@ pub(crate) async fn spawn_wait(
     capture: bool,
     run_timeout: Duration,
     lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    input: Option<std::sync::mpsc::Receiver<String>>,
 ) -> Result<ChildOut> {
     use nix::sys::signal::{kill, killpg, Signal};
     use std::io::IsTerminal;
@@ -1855,9 +1983,13 @@ pub(crate) async fn spawn_wait(
             let mut cmd = std::process::Command::new(&t);
             cmd.args(&a).env_clear().envs(&e);
             if capture {
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
+                cmd.stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             }
             if own_group {
                 cmd.process_group(0);
@@ -1867,6 +1999,20 @@ pub(crate) async fn spawn_wait(
                     let _ = pid_tx.send(Err(err));
                 }
                 Ok(mut child) => {
+                    // Control input: one line per message, written by its own thread; the
+                    // pipe closes when the sender is dropped (or the child stops reading).
+                    if let (Some(rx), Some(mut sin)) = (input, child.stdin.take()) {
+                        let _ = std::thread::Builder::new()
+                            .name("carry-stdin".into())
+                            .spawn(move || {
+                                use std::io::Write as _;
+                                for l in rx {
+                                    if writeln!(sin, "{l}").and_then(|_| sin.flush()).is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                    }
                     let out = child.stdout.take().map(|p| read_pipe(p, lines));
                     let err = child.stderr.take().map(|p| read_pipe(p, None));
                     let _ = pid_tx.send(Ok((child.id(), (out, err))));
@@ -2208,6 +2354,78 @@ mod tests {
         assert!(parse_configure(gh, b"  \n").is_err());
         let bad = parse_configure(gh, br#"{"token": "secret-in-bad-json", }"#).unwrap_err();
         assert!(!bad.to_string().contains("secret-in-bad-json"));
+    }
+
+    #[test]
+    fn login_lines_open_only_login_domains() {
+        let gh = catalog::get("gh").unwrap().login_domains;
+        let ok = |u: &str| login_url_allowed(u, gh);
+        assert_eq!(
+            ok("https://github.com/login/device").as_deref(),
+            Some("https://github.com/login/device")
+        );
+        assert!(ok("https://api.github.com/x").is_some());
+        assert!(ok("https://GitHub.com/login/device").is_some());
+        for bad in [
+            "http://github.com/login/device",
+            "https://github.com.evil.test/login/device",
+            "https://github.com@evil.test/",
+            "https://user@github.com/",
+            "https://evilgithub.com/",
+            "https://evil.test/github.com",
+            "https://140.82.112.3/",
+            "github.com/login/device",
+        ] {
+            assert_eq!(ok(bad), None, "{bad}");
+        }
+        // `*.name` is a subdomain, never the bare name
+        assert_eq!(login_url_allowed("https://githubassets.com/", gh), None);
+        assert!(login_url_allowed("https://x.githubassets.com/", gh).is_some());
+        // the warning's message form: the `;` after the URL is not part of it
+        let w = |m: &str| {
+            json!({"v": 1, "event": "warning", "code": "url_from_output", "message": m}).to_string()
+        };
+        let mut end = LoginEnd::default();
+        let line = w("child printed https://github.com/login/device; send {\"cmd\":\"open\",\"url\":...} to open it");
+        assert_eq!(
+            login_line(&line, &mut end, gh),
+            Some(LoginLine::Open("https://github.com/login/device".into()))
+        );
+        assert_eq!(
+            login_line(
+                &w("child printed https://evil.test/login/device; send"),
+                &mut end,
+                gh
+            ),
+            None
+        );
+        // a url field wins over the message
+        let line = json!({"v": 1, "event": "warning", "code": "url_from_output", "url": "https://github.com/a", "message": "child printed https://evil.test/; send"}).to_string();
+        assert_eq!(
+            login_line(&line, &mut end, gh),
+            Some(LoginLine::Open("https://github.com/a".into()))
+        );
+        // other warnings never open anything
+        let line = json!({"v": 1, "event": "warning", "code": "other", "message": "child printed https://github.com/x; send"}).to_string();
+        assert_eq!(login_line(&line, &mut end, gh), None);
+        // one-time codes: only the code, and only a plain one
+        let uc =
+            |c: Value| json!({"v": 1, "event": "user_code", "code": c, "extra": "x"}).to_string();
+        assert_eq!(
+            login_line(&uc(json!("ABCD-1234")), &mut end, gh),
+            Some(LoginLine::Show(
+                json!({"event": "user_code", "code": "ABCD-1234"})
+            ))
+        );
+        for bad in [
+            json!("<b>x</b>"),
+            json!(""),
+            json!("A".repeat(65)),
+            json!(1234),
+        ] {
+            assert_eq!(login_line(&uc(bad.clone()), &mut end, gh), None, "{bad}");
+        }
+        assert!(!end.done && end.reason.is_none());
     }
 
     #[test]

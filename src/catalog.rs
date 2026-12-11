@@ -276,7 +276,7 @@ pub const APPS: &[App] = &[
         revoke: Some(&["logout", "{account}", "--yes"]),
         rotates: true,
         // 4: apl's own store failed (a refreshed token may be half-saved): never written back
-        no_write_back_exit_codes: &[4],
+        no_write_back_exit_codes: &[7],
         required_env: &["APL_MASTER_KEY"],
         run_timeout_secs: None,
         login_domains: &["accounts.google.com", "login.microsoftonline.com"],
