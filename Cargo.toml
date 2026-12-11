@@ -26,6 +26,7 @@ blake3 = "1"
 zstd = "0.13"
 chacha20poly1305 = { version = "0.10", features = ["stream"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 hkdf = "0.12"
 sha2 = "0.10"
 rand = "0.8"
@@ -33,6 +34,7 @@ hex = "0.4"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 nix = { version = "0.29", features = ["signal", "process", "fs", "resource", "user"] }
+libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 dirs = "5"
 tracing = "0.1"

@@ -14,11 +14,14 @@
 //! Nothing survives locally between commands: exec restores into a fresh 0700 dir,
 //! runs the tool, writes back only what changed, and wipes the dir on every path.
 use crate::catalog::{self, App, Configure};
-use crate::crypto::{Cipher, DataKey, MasterKey, WrappedKey};
+use crate::crypto::{
+    escrow_key_id, parse_escrow_public, Cipher, DataKey, EscrowSeal, EscrowSecret, MasterKey,
+    WrappedKey,
+};
 use crate::ctx;
 use crate::error::{CarryError, Result};
 use crate::model::{Entry, EntryKind, Head, Manifest, FORMAT_VERSION, INLINE_MAX};
-use crate::repo::{Lease, Repo};
+use crate::repo::{Lease, Repo, RepoConfig};
 use crate::settings::Settings;
 use crate::store::Store;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -71,11 +74,11 @@ struct UserKeyRecord {
     user: String,
     cipher: String,
     wrapped_keys: Vec<WrappedKey>,
-    /// The user key sealed under the repo data key (bound to the user id). The repo key is
-    /// wrapped by every master key in the repo config, escrow keys included, so losing the
-    /// primary master key does not lose the user.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    escrow: Option<String>,
+    /// The user key sealed to each escrow recipient (X25519) in the repo config at create time,
+    /// bound to the user id. Only the escrow private key opens these; master keys do not.
+    /// (Round-2 records carried an `escrow` seal under the repo key; it is ignored.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    escrow_seals: Vec<EscrowSeal>,
     created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -160,18 +163,22 @@ fn user_prefix(id: &str) -> String {
 
 /// A new user's key record: the key wrapped by the master key, and sealed under the
 /// repo key for the escrow keys.
-fn key_record(main: &Repo, mk: &MasterKey, id: &str, dk: &DataKey) -> UserKeyRecord {
-    UserKeyRecord {
+fn key_record(main: &Repo, mk: &MasterKey, id: &str, dk: &DataKey) -> Result<UserKeyRecord> {
+    let mut escrow_seals = vec![];
+    for r in main.verified_escrow()? {
+        escrow_seals.push(dk.seal_to(&parse_escrow_public(&r.public_key)?, id)?);
+    }
+    Ok(UserKeyRecord {
         format: FORMAT_VERSION,
         user: id.to_string(),
         cipher: "xchacha20poly1305+zstd".into(),
         wrapped_keys: vec![dk.wrap_bound(mk, id)],
-        escrow: main.data_key().map(|rk| rk.seal_key(dk, id)),
+        escrow_seals,
         created_at: chrono::Utc::now(),
-    }
+    })
 }
 
-async fn unwrap_user(main: &Repo, mk: &MasterKey, id: &str, raw: &[u8]) -> Result<Repo> {
+fn parse_record(id: &str, raw: &[u8]) -> Result<UserKeyRecord> {
     let rec: UserKeyRecord = serde_json::from_slice(raw)
         .map_err(|e| CarryError::Invalid(format!("user key record: {e}")))?;
     if rec.user != id {
@@ -179,19 +186,34 @@ async fn unwrap_user(main: &Repo, mk: &MasterKey, id: &str, raw: &[u8]) -> Resul
             "key record under users/{id} names another user"
         )));
     }
-    let dk = if rec.wrapped_keys.iter().any(|w| w.kid == mk.key_id()) {
-        DataKey::unwrap_bound(&rec.wrapped_keys, mk, id)?
-    } else {
-        // Another master key (escrow) opened the repo: reach the user key through the repo key.
-        match (&rec.escrow, main.data_key()) {
-            (Some(sealed), Some(rk)) => rk.open_key(sealed, id)?,
-            _ => {
-                return Err(CarryError::BadKey(
-                    "master key does not match this user's key record".into(),
-                ))
-            }
-        }
-    };
+    Ok(rec)
+}
+
+/// Open a user with an escrow private key alone (no master key).
+fn unwrap_user_escrow(
+    store: &Store,
+    config: &RepoConfig,
+    sk: &EscrowSecret,
+    id: &str,
+    raw: &[u8],
+) -> Result<Repo> {
+    let rec = parse_record(id, raw)?;
+    let dk = DataKey::open_escrow(&rec.escrow_seals, sk, id)?;
+    Ok(Repo::with_cipher(
+        store.scoped(&user_prefix(id)),
+        config.clone(),
+        Cipher::Encrypted(dk),
+    ))
+}
+
+async fn unwrap_user(main: &Repo, mk: &MasterKey, id: &str, raw: &[u8]) -> Result<Repo> {
+    let rec = parse_record(id, raw)?;
+    if !rec.wrapped_keys.iter().any(|w| w.kid == mk.key_id()) {
+        return Err(CarryError::BadKey(
+            "master key does not match this user's key record (an escrow key opens it only through CARRY_ESCROW_KEY)".into(),
+        ));
+    }
+    let dk = DataKey::unwrap_bound(&rec.wrapped_keys, mk, id)?;
     Ok(Repo::with_cipher(
         main.store.scoped(&user_prefix(id)),
         main.config.clone(),
@@ -202,6 +224,9 @@ async fn unwrap_user(main: &Repo, mk: &MasterKey, id: &str, raw: &[u8]) -> Resul
 /// Open an existing user. NotFound unless both the key record and the user state exist.
 pub async fn open_user(s: &Settings, id: &str) -> Result<UserCtx> {
     check_name("user id", id)?;
+    if let (None, Some(ek)) = (&s.master_key, &s.escrow_key) {
+        return open_user_escrow(s, &EscrowSecret::from_base64(ek)?, id).await;
+    }
     let mk = master_key(s)?;
     let main = ctx::open_repo(s).await?;
     require_encrypted(&main)?;
@@ -216,6 +241,74 @@ pub async fn open_user(s: &Settings, id: &str) -> Result<UserCtx> {
         return Err(CarryError::NotFound(format!("user '{id}'")));
     }
     Ok(UserCtx { repo })
+}
+
+/// Escrow-only open: read the repo config without unwrapping it (no master key), then open
+/// the user's seal. Read-only: the CLI refuses writes without a master key.
+async fn open_user_escrow(s: &Settings, sk: &EscrowSecret, id: &str) -> Result<UserCtx> {
+    let store = ctx::store_from(s)?;
+    let raw = store
+        .get_opt(crate::repo::CONFIG_KEY)
+        .await?
+        .ok_or_else(|| CarryError::NotFound("repository config (not initialised)".into()))?;
+    let config: RepoConfig = serde_json::from_slice(&raw)
+        .map_err(|e| CarryError::Invalid(format!("repository config: {e}")))?;
+    if !config.encrypted {
+        return Err(CarryError::Usage(
+            "per-user state needs an encrypted repository (it holds credentials)".into(),
+        ));
+    }
+    let rec = store
+        .scoped(&user_prefix(id))
+        .get_opt(USER_KEY)
+        .await?
+        .ok_or_else(|| CarryError::NotFound(format!("user '{id}'")))?;
+    let repo = unwrap_user_escrow(&store, &config, sk, id, &rec)?;
+    if repo.read_head(&user_state(id)).await?.is_none() {
+        return Err(CarryError::NotFound(format!("user '{id}'")));
+    }
+    Ok(UserCtx { repo })
+}
+
+// ---------- escrow recipients ----------
+
+/// Make an escrow key pair. The private key is written to `out` (0600, never overwritten)
+/// and never printed; the result holds the public key only.
+pub fn escrow_keygen(out: &Path) -> Result<Value> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let sk = EscrowSecret::generate();
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .map_err(|e| CarryError::Usage(format!("{}: {e}", out.display())))?;
+    f.write_all(format!("{}\n", sk.to_base64()).as_bytes())
+        .map_err(|e| CarryError::Internal(anyhow::anyhow!(e)))?;
+    let pk = sk.public();
+    Ok(json!({
+        "key_id": escrow_key_id(&pk),
+        "public_key": B64.encode(pk),
+        "private_key_file": out.display().to_string(),
+    }))
+}
+
+pub async fn escrow_add(s: &Settings, public_key: &str) -> Result<Value> {
+    let pk = parse_escrow_public(public_key)?;
+    master_key(s)?;
+    let main = ctx::open_repo(s).await?;
+    require_encrypted(&main)?;
+    let added = main.add_escrow(pk).await?;
+    Ok(json!({"key_id": escrow_key_id(&pk), "added": added}))
+}
+
+pub async fn escrow_ls(s: &Settings) -> Result<Value> {
+    master_key(s)?;
+    let main = ctx::open_repo(s).await?;
+    require_encrypted(&main)?;
+    let list = main.verified_escrow()?;
+    Ok(json!({"recipients": list}))
 }
 
 // ---------- users ----------
@@ -233,7 +326,7 @@ pub async fn user_create(s: &Settings, id: &str) -> Result<Value> {
             break;
         }
         let dk = DataKey::generate();
-        let rec = key_record(&main, &mk, id, &dk);
+        let rec = key_record(&main, &mk, id, &dk)?;
         let body = serde_json::to_vec_pretty(&rec)
             .map_err(|e| CarryError::Internal(anyhow::anyhow!(e)))?;
         if store.put_if_absent(USER_KEY, Bytes::from(body)).await? {
@@ -457,7 +550,7 @@ pub async fn app_ls(s: &Settings, id: &str) -> Result<Value> {
             json!({
                 "app": a.name,
                 "tool": a.tool,
-                "browser_login": a.login.is_some(),
+                "browser_login": a.login.is_some() && !a.login_domains.is_empty(),
                 "revoke": a.revoke.is_some(),
                 "rotates": a.rotates,
             })
@@ -922,6 +1015,204 @@ pub async fn app_configure(s: &Settings, id: &str, spec: &str, input: &[u8]) -> 
     Ok(json!({"user": id, "app": app.name, "account": acct_name, "version": head.seq}))
 }
 
+// ---------- login through the login browser ----------
+
+/// The login browser's binary: CARRY_LOGIN_BROWSER, else `xbrowser` on PATH.
+fn login_browser() -> String {
+    std::env::var("CARRY_LOGIN_BROWSER")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "xbrowser".into())
+}
+
+/// How a login run ended, from the browser's terminal line.
+#[derive(Debug, Default)]
+struct LoginEnd {
+    done: bool,
+    reason: Option<String>,
+    error: Option<String>,
+}
+
+/// One line from the login browser. Untrusted: only the fields carry needs are read, and a
+/// link is re-serialised from those (never passed through). Unknown events are ignored.
+fn login_line(line: &str, end: &mut LoginEnd) -> Option<Value> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v.get("v").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let str_of = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    match v.get("event").and_then(Value::as_str)? {
+        "link" => {
+            let url = str_of("url")?;
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return None;
+            }
+            let mut out = json!({"event": "link", "url": url});
+            for k in ["expires_at", "reason", "session"] {
+                if let Some(s) = str_of(k) {
+                    out[k] = json!(s);
+                }
+            }
+            Some(out)
+        }
+        "error" => {
+            end.error = str_of("code");
+            None
+        }
+        "done" => {
+            end.done = true;
+            None
+        }
+        "closed" => {
+            end.reason = str_of("reason");
+            None
+        }
+        _ => None,
+    }
+}
+
+/// `app configure <user> <app>[@account] --login`: run the app's login command under the login
+/// browser in a fresh private dir, stream each link to stdout (JSONL), and on success store
+/// what the login wrote. On error, a closed browser, a timeout or a kill: nothing is stored
+/// and the dir is wiped (a killed carry's dir is swept by the next carry).
+pub async fn configure_login(
+    s: &Settings,
+    id: &str,
+    spec: &str,
+    run_timeout: Option<Duration>,
+) -> Result<Value> {
+    let (app, acct_name) = parse_app(spec)?;
+    let login = match (app.login, app.login_domains.is_empty()) {
+        (Some(l), false) => l,
+        _ => {
+            return Err(CarryError::Usage(format!(
+                "{} has no browser login in carry; use --stdin",
+                app.name
+            )))
+        }
+    };
+    let uc = open_user(s, id).await?;
+    let a = account(&uc, app, &acct_name);
+    // Stored env (apl's master key, say) carries over to a re-login of an existing account.
+    let stored_env = match ctx::current(&a.repo, &a.state).await? {
+        Some((_, _, m)) => m.env,
+        None => BTreeMap::new(),
+    };
+    let dir = ExecDir::new()?;
+    for p in app.paths {
+        let path = dir.cfg().join(p.rel);
+        let d = if p.is_dir {
+            Some(path.as_path())
+        } else {
+            path.parent()
+        };
+        if let Some(d) = d {
+            mkdir_private(d).map_err(|e| CarryError::Internal(anyhow::anyhow!("{e}")))?;
+        }
+    }
+    let env = child_env(app, dir.path(), &stored_env, std::env::vars());
+    let max_sessions = std::env::var("CARRY_LOGIN_MAX_SESSIONS")
+        .ok()
+        .filter(|v| v.parse::<u32>().is_ok())
+        .unwrap_or_else(|| "4".into());
+    let mut args: Vec<String> = vec![
+        "run".into(),
+        "--json".into(),
+        "--allow-domains".into(),
+        app.login_domains.join(","),
+        "--max-sessions".into(),
+        max_sessions,
+        "--".into(),
+        app.tool.into(),
+    ];
+    args.extend(login.iter().map(|x| x.replace("{account}", &acct_name)));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut end = LoginEnd::default();
+    let emit = |line: String, end: &mut LoginEnd| {
+        if let Some(v) = login_line(&line, end) {
+            use std::io::Write as _;
+            let mut o = std::io::stdout().lock();
+            let _ = writeln!(o, "{v}");
+            let _ = o.flush();
+        }
+    };
+    let rt = run_timeout_for(app, run_timeout);
+    let browser = login_browser();
+    let run = spawn_wait(&browser, &args, &env, true, rt, Some(tx));
+    tokio::pin!(run);
+    let co = loop {
+        tokio::select! {
+            Some(l) = rx.recv() => emit(l, &mut end),
+            r = &mut run => break r,
+        }
+    };
+    while let Ok(l) = rx.try_recv() {
+        emit(l, &mut end);
+    }
+    let co = co?;
+    if co.timed_out || !end.done || co.code != 0 {
+        drop(dir);
+        let why = if co.timed_out {
+            "timeout".to_string()
+        } else {
+            end.reason
+                .clone()
+                .unwrap_or_else(|| format!("exit {}", co.code))
+        };
+        let msg = match &end.error {
+            Some(c) => format!("login did not complete ({why}, {c}); nothing stored"),
+            None => format!("login did not complete ({why}); nothing stored"),
+        };
+        return Err(if end.reason.as_deref() == Some("max_sessions") {
+            CarryError::Conflict(format!("{msg}: login capacity is full, retry later"))
+        } else {
+            CarryError::Refused(msg)
+        });
+    }
+    let snap = snapshot(&a, &dir.cfg());
+    drop(dir);
+    let snap = snap?;
+    if snap.is_empty() {
+        return Err(CarryError::Invalid(
+            "login reported success but left no credentials; nothing stored".into(),
+        ));
+    }
+    let ours = entries_of(&snap);
+    a.ensure_user().await?;
+    let head = match a.repo.read_head(&a.state).await? {
+        // A first login: create-if-absent, no lease (a lease object would outlive a kill).
+        None => {
+            upload(&a.repo, &snap).await?;
+            let m = next_manifest(None, "app_login", a.label(), ours, stored_env);
+            a.repo.commit(&a.state, None, &m).await?
+        }
+        // A re-login: under the lease, on top of the current version.
+        Some(_) => {
+            let guard = LeaseGuard::acquire(&a.repo, &a.state, timeout(s)).await?;
+            let res = async {
+                a.ensure_user().await?;
+                upload(&a.repo, &snap).await?;
+                let cur = ctx::current(&a.repo, &a.state).await?;
+                let m = next_manifest(
+                    cur.as_ref().map(|(h, _, m)| (h, m)),
+                    "app_login",
+                    a.label(),
+                    ours,
+                    stored_env,
+                );
+                let head = a.repo.commit(&a.state, cur.map(|(_, e, _)| e), &m).await?;
+                prune_if_held(&a, &head, &guard).await;
+                Ok::<_, CarryError>(head)
+            }
+            .await;
+            guard.finish(&a).await;
+            res?
+        }
+    };
+    Ok(
+        json!({"user": id, "app": app.name, "account": acct_name, "version": head.seq, "login": true}),
+    )
+}
 async fn prune_if_held(a: &Account, head: &Head, guard: &LeaseGuard) {
     if !guard.held() {
         eprintln!("carry: warning: lease lost before pruning; old versions kept");
@@ -1245,6 +1536,10 @@ pub struct SandboxOut {
     pub stderr: Vec<u8>,
     /// New version when the run changed the credentials and they were written back.
     pub version: Option<u64>,
+    /// The run timeout expired (SIGTERM was sent).
+    pub timed_out: bool,
+    /// The tool had to be SIGKILLed: nothing was written back.
+    pub killed: bool,
 }
 
 /// Load HEAD and materialise it; retried when a concurrent prune removed what we were reading.
@@ -1281,6 +1576,7 @@ pub(crate) async fn run_sandbox(
     capture: bool,
     write_back: bool,
     held: Option<&LeaseGuard>,
+    run_timeout: Duration,
 ) -> Result<SandboxOut> {
     // Check first: acquiring a lease creates the lease object, which would make an
     // unconfigured account look like it exists.
@@ -1288,10 +1584,10 @@ pub(crate) async fn run_sandbox(
         return Err(a.not_configured());
     }
     if held.is_some() || !a.app.rotates {
-        return run_locked(s, a, args, capture, write_back, held).await;
+        return run_locked(s, a, args, capture, write_back, held, run_timeout).await;
     }
     let g = LeaseGuard::acquire(&a.repo, &a.state, timeout(s)).await?;
-    let res = run_locked(s, a, args, capture, write_back, Some(&g)).await;
+    let res = run_locked(s, a, args, capture, write_back, Some(&g), run_timeout).await;
     g.finish(a).await;
     res
 }
@@ -1303,10 +1599,29 @@ async fn run_locked(
     capture: bool,
     write_back: bool,
     guard: Option<&LeaseGuard>,
+    run_timeout: Duration,
 ) -> Result<SandboxOut> {
     let (head, etag, base, dir) = restore_into(a).await?;
     let env = child_env(a.app, dir.path(), &base.env, std::env::vars());
-    let (exit_code, stdout, stderr) = spawn_wait(a.app.tool, args, &env, capture).await?;
+    let co = spawn_wait(a.app.tool, args, &env, capture, run_timeout, None).await?;
+    let (exit_code, stdout, stderr, timed_out, killed) =
+        (co.code, co.stdout, co.stderr, co.timed_out, co.killed);
+    if killed {
+        // SIGKILLed mid-write: what it left is not trusted. Wipe; the caller releases the lease.
+        drop(dir);
+        eprintln!(
+            "carry: {} was killed after its run timeout; its config is not written back",
+            a.app.tool
+        );
+        return Ok(SandboxOut {
+            exit_code,
+            stdout,
+            stderr,
+            version: None,
+            timed_out,
+            killed,
+        });
+    }
     let snap = snapshot(a, &dir.cfg());
     drop(dir); // wipe before anything else can fail
     let snap = snap?;
@@ -1324,6 +1639,8 @@ async fn run_locked(
             stdout,
             stderr,
             version: None,
+            timed_out,
+            killed,
         });
     }
     let new_head = match guard {
@@ -1377,24 +1694,147 @@ async fn run_locked(
         stdout,
         stderr,
         version: Some(new_head.seq),
+        timed_out,
+        killed,
     })
 }
 
-async fn spawn_wait(
+/// What a tool run left: its exit code, output, and whether the run timeout ended it.
+pub(crate) struct ChildOut {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// The run timeout expired and the tool got SIGTERM.
+    pub timed_out: bool,
+    /// The tool outlived the grace period and was SIGKILLed: nothing it left is trusted.
+    pub killed: bool,
+}
+
+/// Default exec run timeout; the catalog may override it per app, `--run-timeout` per run.
+pub(crate) const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// SIGTERM .. SIGKILL.
+pub(crate) const KILL_GRACE: Duration = Duration::from_secs(10);
+/// After the tool exits, how long its output pipes may stay open (a grandchild kept them).
+const PIPE_DRAIN: Duration = Duration::from_secs(2);
+
+/// Parse a run timeout: `90s`, `30m`, `2h` or plain seconds. Zero is refused.
+pub fn parse_duration(s: &str) -> Result<Duration> {
+    let (num, mult) = match s.trim().char_indices().last() {
+        Some((i, 's')) => (&s[..i], 1),
+        Some((i, 'm')) => (&s[..i], 60),
+        Some((i, 'h')) => (&s[..i], 3600),
+        _ => (s.trim(), 1),
+    };
+    match num.parse::<u64>() {
+        Ok(n) if n > 0 => Ok(Duration::from_secs(n.saturating_mul(mult))),
+        _ => Err(CarryError::Usage(format!(
+            "bad duration '{s}' (e.g. 90s, 30m, 2h; must be > 0)"
+        ))),
+    }
+}
+
+/// The run timeout for an app: the flag, else the catalog's, else 30 min.
+pub(crate) fn run_timeout_for(app: &App, flag: Option<Duration>) -> Duration {
+    flag.or(app.run_timeout_secs.map(Duration::from_secs))
+        .unwrap_or(DEFAULT_RUN_TIMEOUT)
+}
+
+#[derive(Default)]
+struct Pipe {
+    buf: Vec<u8>,
+    done: bool,
+}
+
+/// Read a child's pipe on its own thread. With `lines`, each line goes to the channel
+/// instead of the buffer.
+fn read_pipe(
+    mut r: impl std::io::Read + Send + 'static,
+    lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Arc<std::sync::Mutex<Pipe>> {
+    let p = Arc::new(std::sync::Mutex::new(Pipe::default()));
+    let q = p.clone();
+    std::thread::spawn(move || {
+        let (mut chunk, mut pending) = ([0u8; 8192], Vec::new());
+        loop {
+            let n = match r.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            match &lines {
+                Some(tx) => {
+                    pending.extend_from_slice(&chunk[..n]);
+                    while let Some(i) = pending.iter().position(|b| *b == b'\n') {
+                        let line: Vec<u8> = pending.drain(..=i).collect();
+                        let _ = tx.send(String::from_utf8_lossy(&line[..i]).into_owned());
+                    }
+                    if pending.len() > 1 << 20 {
+                        pending.clear(); // a "line" over 1 MiB is not a contract line
+                    }
+                }
+                None => q.lock().unwrap().buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        if let (Some(tx), false) = (&lines, pending.is_empty()) {
+            let _ = tx.send(String::from_utf8_lossy(&pending).into_owned());
+        }
+        q.lock().unwrap().done = true;
+    });
+    p
+}
+
+/// Block until `pid` has exited, without reaping it: its pid (and so its process group
+/// id) stays reserved until the caller reaps, so a late signal cannot hit a reused pid.
+fn wait_exit_unreaped(pid: u32) {
+    loop {
+        // SAFETY: waitid with WNOWAIT only reads the child's state into a zeroed siginfo.
+        let r = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+}
+
+/// Spawn `tool` and wait for it, at most `run_timeout`; then SIGTERM, `KILL_GRACE`,
+/// SIGKILL. A non-interactive run gets its own process group, so the signals reach what
+/// it started too; an interactive one (stdin is a terminal) stays in carry's group, where
+/// the terminal can still reach it, and only the tool itself is signalled.
+pub(crate) async fn spawn_wait(
     tool: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
     capture: bool,
-) -> Result<(i32, Vec<u8>, Vec<u8>)> {
+    run_timeout: Duration,
+    lines: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<ChildOut> {
+    use nix::sys::signal::{kill, killpg, Signal};
+    use std::io::IsTerminal;
+    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
+    type Pipes = (
+        Option<Arc<std::sync::Mutex<Pipe>>>,
+        Option<Arc<std::sync::Mutex<Pipe>>>,
+    );
+    let own_group = capture || !std::io::stdin().is_terminal();
     // A child that sets PR_SET_PDEATHSIG (xbrowser does) is signalled when the THREAD that
     // forked it exits, not the process. So the child is spawned and waited on from one
     // dedicated thread that lives for the whole run: never a blocking-pool thread, which
     // exits when idle and would kill a long, idle login.
-    let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<std::io::Result<u32>>();
-    let (done_tx, done_rx) =
-        tokio::sync::oneshot::channel::<std::io::Result<std::process::Output>>();
-    let (t, a, e) = (tool.to_string(), args.to_vec(), env.clone());
+    let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<std::io::Result<(u32, Pipes)>>();
+    let (done_tx, mut done_rx) =
+        tokio::sync::oneshot::channel::<std::io::Result<std::process::ExitStatus>>();
+    // true once the child is reaped: no signal is sent after that (its pid may be reused).
+    let reaped = Arc::new(std::sync::Mutex::new(false));
+    let (t, a, e, r2) = (tool.to_string(), args.to_vec(), env.clone(), reaped.clone());
     std::thread::Builder::new()
         .name("carry-child".into())
         .spawn(move || {
@@ -1405,31 +1845,88 @@ async fn spawn_wait(
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
             }
+            if own_group {
+                cmd.process_group(0);
+            }
             match cmd.spawn() {
                 Err(err) => {
                     let _ = pid_tx.send(Err(err));
                 }
-                Ok(child) => {
-                    let _ = pid_tx.send(Ok(child.id()));
-                    let _ = done_tx.send(child.wait_with_output());
+                Ok(mut child) => {
+                    let out = child.stdout.take().map(|p| read_pipe(p, lines));
+                    let err = child.stderr.take().map(|p| read_pipe(p, None));
+                    let _ = pid_tx.send(Ok((child.id(), (out, err))));
+                    wait_exit_unreaped(child.id());
+                    let st = {
+                        let mut g = r2.lock().unwrap();
+                        let st = child.wait();
+                        *g = true;
+                        st
+                    };
+                    let _ = done_tx.send(st);
                 }
             }
         })
         .map_err(|e| CarryError::Internal(anyhow::anyhow!("spawn thread: {e}")))?;
     let lost = |_| CarryError::Internal(anyhow::anyhow!("child thread for {tool} vanished"));
-    let pid = pid_rx.await.map_err(lost)?.map_err(|e| match e.kind() {
+    let (pid, (out_p, err_p)) = pid_rx.await.map_err(lost)?.map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => CarryError::NotFound(format!("tool '{tool}' not on PATH")),
         _ => CarryError::Internal(anyhow::anyhow!("cannot start {tool}: {e}")),
     })?;
-    let fwd = tokio::spawn(crate::run::forward_signals(nix::unistd::Pid::from_raw(
-        pid as i32,
-    )));
-    let out = done_rx.await;
+    let npid = nix::unistd::Pid::from_raw(pid as i32);
+    let signal = |sig: Signal| {
+        let g = reaped.lock().unwrap();
+        if !*g {
+            let _ = if own_group {
+                killpg(npid, sig)
+            } else {
+                kill(npid, sig)
+            };
+        }
+    };
+    let fwd = tokio::spawn(crate::run::forward_signals(npid));
+    let (status, timed_out, killed) = tokio::select! {
+        r = &mut done_rx => (r, false, false),
+        _ = tokio::time::sleep(run_timeout) => {
+            eprintln!(
+                "carry: {tool} is still running after its run timeout ({}s): SIGTERM, then SIGKILL after {}s",
+                run_timeout.as_secs(),
+                KILL_GRACE.as_secs()
+            );
+            signal(Signal::SIGTERM);
+            match tokio::time::timeout(KILL_GRACE, &mut done_rx).await {
+                Ok(r) => (r, true, false),
+                Err(_) => {
+                    signal(Signal::SIGKILL);
+                    (done_rx.await, true, true)
+                }
+            }
+        }
+    };
     fwd.abort();
-    let o = out
+    let st = status
         .map_err(lost)?
         .map_err(|e| CarryError::Internal(anyhow::anyhow!("wait for {tool}: {e}")))?;
-    Ok((crate::run::exit_code(o.status), o.stdout, o.stderr))
+    // The tool is gone; its pipes close unless something it started holds them.
+    let deadline = Instant::now() + PIPE_DRAIN;
+    let all_done = |ps: &[&Option<Arc<std::sync::Mutex<Pipe>>>]| {
+        ps.iter()
+            .all(|p| p.as_ref().is_none_or(|p| p.lock().unwrap().done))
+    };
+    while !all_done(&[&out_p, &err_p]) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let take = |p: Option<Arc<std::sync::Mutex<Pipe>>>| {
+        p.map(|p| std::mem::take(&mut p.lock().unwrap().buf))
+            .unwrap_or_default()
+    };
+    Ok(ChildOut {
+        code: crate::run::exit_code(st),
+        stdout: take(out_p),
+        stderr: take(err_p),
+        timed_out,
+        killed,
+    })
 }
 
 // ---------- commands over the sandbox ----------
@@ -1440,13 +1937,25 @@ pub enum ExecResult {
     Json(Value),
 }
 
-pub async fn exec(s: &Settings, id: &str, spec: &str, args: Vec<String>) -> Result<ExecResult> {
+pub async fn exec(
+    s: &Settings,
+    id: &str,
+    spec: &str,
+    args: Vec<String>,
+    run_timeout: Option<Duration>,
+) -> Result<ExecResult> {
     let (app, acct_name) = parse_app(spec)?;
     let uc = open_user(s, id).await?;
     let a = account(&uc, app, &acct_name);
-    let out = run_sandbox(s, &a, &args, s.json, true, None).await?;
+    let rt = run_timeout_for(app, run_timeout);
+    let out = run_sandbox(s, &a, &args, s.json, true, None, rt).await?;
     if !s.json {
-        return Ok(ExecResult::Exit(out.exit_code));
+        // like timeout(1): 124 when the run timeout ended the tool
+        return Ok(ExecResult::Exit(if out.timed_out {
+            124
+        } else {
+            out.exit_code
+        }));
     }
     Ok(ExecResult::Json(json!({
         "user": id,
@@ -1457,6 +1966,8 @@ pub async fn exec(s: &Settings, id: &str, spec: &str, args: Vec<String>) -> Resu
         "stderr": String::from_utf8_lossy(&out.stderr),
         "written_back": out.version.is_some(),
         "version": out.version,
+        "timed_out": out.timed_out,
+        "killed": out.killed,
     })))
 }
 
@@ -1495,7 +2006,7 @@ async fn status_of(s: &Settings, a: &Account) -> Result<Value> {
         ));
     };
     let args = catalog::render(h.args, &a.name);
-    match run_sandbox(s, a, &args, true, true, None).await {
+    match run_sandbox(s, a, &args, true, true, None, run_timeout_for(a.app, None)).await {
         Ok(o) => Ok(with(classify(&h, o.exit_code, &o.stdout, &o.stderr), None)),
         Err(CarryError::NotFound(m)) if m.contains("not configured") => {
             Ok(with("needs_login", None))
@@ -1557,7 +2068,17 @@ async fn revoke_locked(
         Some(_) if !configured => "skipped".to_string(),
         Some(args) => {
             let args = catalog::render(args, &a.name);
-            match run_sandbox(s, a, &args, true, false, Some(g)).await {
+            match run_sandbox(
+                s,
+                a,
+                &args,
+                true,
+                false,
+                Some(g),
+                run_timeout_for(a.app, None),
+            )
+            .await
+            {
                 Ok(o) if o.exit_code == 0 => "revoked".to_string(),
                 Ok(o) if !force => {
                     return Err(CarryError::Refused(format!(
@@ -1743,76 +2264,124 @@ mod tests {
         assert!(!p.exists());
     }
 
-    /// Two users' keys are independent, and a key record copied to another user's
-    /// prefix does not open there (the wrap is bound to the user id).
-    /// Escrow: the repo key is wrapped by the primary and an escrow master key. A user
-    /// created with the primary still opens with the escrow key alone (through the repo
-    /// key), and the escrow seal is bound to the user id.
+    /// Escrow: the user key is sealed to X25519 recipients from the repo config. The escrow
+    /// private key alone opens a user. A second master key in the repo config (whatever
+    /// profile holds it, read-only included) opens the repo but not the user. The seal is
+    /// bound to the user id. A round-2 record's repo-key seal is ignored. An escrow list
+    /// changed without the repo key is refused at user create.
     #[tokio::test]
-    async fn escrow_master_key_opens_users() {
+    async fn escrow_private_key_opens_users_and_nothing_else_does() {
+        use crate::repo::{EscrowRecipient, CONFIG_KEY};
         let store = Store::from_object_store(Arc::new(InMemory::new()), "e");
-        let (primary, escrow) = (MasterKey::generate(), MasterKey::generate());
+        let (primary, second) = (MasterKey::generate(), MasterKey::generate());
         let rk = DataKey::generate();
-        let cfg = RepoConfig {
+        let esk = EscrowSecret::generate();
+        let cfg0 = RepoConfig {
             format: FORMAT_VERSION,
             encrypted: true,
             cipher: "x".into(),
-            wrapped_keys: vec![rk.wrap(&primary), rk.wrap(&escrow)],
+            wrapped_keys: vec![rk.wrap(&primary), rk.wrap(&second)],
+            escrow: vec![],
+            escrow_mac: None,
         };
-        let open_main = |mk: &MasterKey| {
+        store
+            .put_if_absent(CONFIG_KEY, Bytes::from(serde_json::to_vec(&cfg0).unwrap()))
+            .await
+            .unwrap();
+        let open_main = |cfg: &RepoConfig, mk: &MasterKey| {
             let k = DataKey::unwrap_any(&cfg.wrapped_keys, mk).unwrap();
             Repo::with_cipher(store.clone(), cfg.clone(), Cipher::Encrypted(k))
         };
-        let main_p = open_main(&primary);
-        let raw = serde_json::to_vec(&key_record(
-            &main_p,
-            &primary,
-            "alice",
-            &DataKey::generate(),
-        ))
+        let m0 = open_main(&cfg0, &primary);
+        assert!(m0.add_escrow(esk.public()).await.unwrap());
+        assert!(!m0.add_escrow(esk.public()).await.unwrap(), "added twice");
+        let cfg: RepoConfig =
+            serde_json::from_slice(&store.get_opt(CONFIG_KEY).await.unwrap().unwrap()).unwrap();
+        assert_eq!(cfg.escrow.len(), 1);
+        let main_p = open_main(&cfg, &primary);
+        let raw = serde_json::to_vec(
+            &key_record(&main_p, &primary, "alice", &DataKey::generate()).unwrap(),
+        )
         .unwrap();
         let alice = unwrap_user(&main_p, &primary, "alice", &raw).await.unwrap();
         let mut m = ctx::empty_manifest(ctx::make_op("t", vec![]));
         m.seq = 1;
         m.entries.insert("/gh/hosts.yml".into(), file("secret"));
         alice.commit("gh.default", None, &m).await.unwrap();
-        // the primary key is lost: the escrow key alone opens alice's data
-        let main_e = open_main(&escrow);
-        let alice_e = unwrap_user(&main_e, &escrow, "alice", &raw).await.unwrap();
+        // the escrow private key alone (no master key) opens alice's data
+        let alice_e = unwrap_user_escrow(&store, &cfg, &esk, "alice", &raw).unwrap();
         let (h, _) = alice_e.read_head("gh.default").await.unwrap().unwrap();
         let got = alice_e
             .load_manifest("gh.default", &h.manifest)
             .await
             .unwrap();
         assert!(got.entries.contains_key("/gh/hosts.yml"));
-        // the escrow seal is bound to alice: moved to bob it does not open
+        // a second master key opens the repo, but not the user
+        let main_s = open_main(&cfg, &second);
+        assert!(main_s.data_key().is_some());
+        assert!(matches!(
+            unwrap_user(&main_s, &second, "alice", &raw).await,
+            Err(CarryError::BadKey(_))
+        ));
+        // a round-2 style record (seal under the repo key) still does not open with it
+        let mut r2: Value = serde_json::from_slice(&raw).unwrap();
+        r2["escrow"] = json!(B64.encode([7u8; 72]));
+        r2["escrow_seals"] = json!([]);
+        assert!(matches!(
+            unwrap_user(&main_s, &second, "alice", &serde_json::to_vec(&r2).unwrap()).await,
+            Err(CarryError::BadKey(_))
+        ));
+        // the seal is bound to alice: moved to bob it does not open
         let mut moved: UserKeyRecord = serde_json::from_slice(&raw).unwrap();
         moved.user = "bob".into();
         assert!(matches!(
-            unwrap_user(
-                &main_e,
-                &escrow,
+            unwrap_user_escrow(
+                &store,
+                &cfg,
+                &esk,
                 "bob",
                 &serde_json::to_vec(&moved).unwrap()
-            )
-            .await,
+            ),
             Err(CarryError::BadKey(_))
         ));
-        // a record without an escrow seal is not opened by the escrow key
-        let mut old: UserKeyRecord = serde_json::from_slice(&raw).unwrap();
-        old.escrow = None;
+        // another escrow key does not open it; a record without seals has no escrow
         assert!(matches!(
-            unwrap_user(
-                &main_e,
-                &escrow,
-                "alice",
-                &serde_json::to_vec(&old).unwrap()
-            )
-            .await,
+            unwrap_user_escrow(&store, &cfg, &EscrowSecret::generate(), "alice", &raw),
             Err(CarryError::BadKey(_))
         ));
-        // a master key that is neither primary nor escrow cannot open the repo at all
-        assert!(DataKey::unwrap_any(&cfg.wrapped_keys, &MasterKey::generate()).is_err());
+        let mut none: UserKeyRecord = serde_json::from_slice(&raw).unwrap();
+        none.escrow_seals.clear();
+        assert!(matches!(
+            unwrap_user_escrow(
+                &store,
+                &cfg,
+                &esk,
+                "alice",
+                &serde_json::to_vec(&none).unwrap()
+            ),
+            Err(CarryError::BadKey(_))
+        ));
+        // a bucket writer adds a recipient without the repo key: user create refuses
+        let thief = EscrowSecret::generate();
+        let mut forged = cfg.clone();
+        forged.escrow.push(EscrowRecipient {
+            key_id: escrow_key_id(&thief.public()),
+            public_key: B64.encode(thief.public()),
+            added_at: chrono::Utc::now(),
+        });
+        let main_f = open_main(&forged, &primary);
+        assert!(matches!(
+            key_record(&main_f, &primary, "carol", &DataKey::generate()),
+            Err(CarryError::Invalid(_))
+        ));
+        // ... and so does add (it checks the stored list before it extends it)
+        let body = Bytes::from(serde_json::to_vec(&forged).unwrap());
+        let (_, etag) = store.get_with_etag(CONFIG_KEY).await.unwrap().unwrap();
+        store.put_if_match(CONFIG_KEY, body, &etag).await.unwrap();
+        assert!(matches!(
+            main_f.add_escrow(EscrowSecret::generate().public()).await,
+            Err(CarryError::Invalid(_))
+        ));
     }
 
     /// Stale exec dirs: a dir whose owner lock is free, or an exec dir with no lock file,
@@ -1871,6 +2440,8 @@ mod tests {
             encrypted: true,
             cipher: "x".into(),
             wrapped_keys: vec![],
+            escrow: vec![],
+            escrow_mac: None,
         };
         let main = Repo::with_cipher(store.clone(), cfg, Cipher::Encrypted(DataKey::generate()));
         let mut repos = Vec::new();
@@ -1881,7 +2452,7 @@ mod tests {
                 user: id.into(),
                 cipher: "x".into(),
                 wrapped_keys: vec![dk.wrap_bound(&mk, id)],
-                escrow: None,
+                escrow_seals: vec![],
                 created_at: chrono::Utc::now(),
             };
             let raw = serde_json::to_vec(&rec).unwrap();

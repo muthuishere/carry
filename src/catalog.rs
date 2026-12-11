@@ -59,6 +59,11 @@ pub struct App {
     pub no_write_back_exit_codes: &'static [i32],
     /// Env the tool refuses to start without; `app configure` requires it in `env`.
     pub required_env: &'static [&'static str],
+    /// Overrides the default exec run timeout (30 min); `exec --run-timeout` overrides both.
+    pub run_timeout_secs: Option<u64>,
+    /// Hosts the login browser may load during `app configure --login` (`*.name` = its
+    /// subdomains). Empty: the app has no browser login in carry.
+    pub login_domains: &'static [&'static str],
     pub configure: Configure,
 }
 
@@ -95,6 +100,13 @@ pub const APPS: &[App] = &[
         rotates: false,
         no_write_back_exit_codes: &[],
         required_env: &[],
+        run_timeout_secs: None,
+        login_domains: &[
+            "github.com",
+            "*.github.com",
+            "*.githubassets.com",
+            "*.githubusercontent.com",
+        ],
         configure: Configure::GhToken,
     },
     App {
@@ -122,6 +134,13 @@ pub const APPS: &[App] = &[
         rotates: false,
         no_write_back_exit_codes: &[],
         required_env: &[],
+        run_timeout_secs: None,
+        login_domains: &[
+            "*.awsapps.com",
+            "*.amazonaws.com",
+            "*.signin.aws",
+            "*.awsstatic.com",
+        ],
         configure: Configure::AwsKeys,
     },
     App {
@@ -160,6 +179,15 @@ pub const APPS: &[App] = &[
         rotates: true,
         no_write_back_exit_codes: &[],
         required_env: &[],
+        run_timeout_secs: None,
+        login_domains: &[
+            "microsoft.com",
+            "*.microsoft.com",
+            "*.microsoftonline.com",
+            "login.live.com",
+            "*.msauth.net",
+            "*.msftauth.net",
+        ],
         configure: Configure::Files,
     },
     App {
@@ -188,6 +216,13 @@ pub const APPS: &[App] = &[
         rotates: false,
         no_write_back_exit_codes: &[],
         required_env: &[],
+        run_timeout_secs: None,
+        // gcloud --no-launch-browser wants the code pasted back on stdin: not driven by carry yet
+        login_domains: &[
+            "accounts.google.com",
+            "*.gstatic.com",
+            "*.googleusercontent.com",
+        ],
         configure: Configure::Files,
     },
     App {
@@ -207,6 +242,8 @@ pub const APPS: &[App] = &[
         rotates: true,
         no_write_back_exit_codes: &[],
         required_env: &[],
+        run_timeout_secs: None,
+        login_domains: &[],
         configure: Configure::RawFile("kube/config"),
     },
     App {
@@ -230,6 +267,8 @@ pub const APPS: &[App] = &[
         // 4: apl's own store failed (a refreshed token may be half-saved): never written back
         no_write_back_exit_codes: &[4],
         required_env: &["APL_MASTER_KEY"],
+        run_timeout_secs: None,
+        login_domains: &[],
         configure: Configure::Files,
     },
 ];

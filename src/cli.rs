@@ -103,14 +103,25 @@ pub enum Command {
     /// A user's apps: list, configure, health status, remove
     #[command(subcommand)]
     App(AppCmd),
+    /// Repository settings: escrow recipients
+    #[command(subcommand)]
+    Repo(RepoCmd),
     /// Run an app's tool as a user: restore its config to a private dir, run, write back if changed, wipe
     Exec {
         user: String,
         /// app[@account], e.g. gh@work (account defaults to "default")
         app: String,
+        /// Stop the tool after this long (90s, 30m, 2h): SIGTERM, then SIGKILL 10s later.
+        /// Default: the catalog's value for the app, else 30m.
+        #[arg(long, value_parser = parse_run_timeout)]
+        run_timeout: Option<std::time::Duration>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+}
+
+fn parse_run_timeout(s: &str) -> std::result::Result<std::time::Duration, String> {
+    crate::users::parse_duration(s).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Subcommand)]
@@ -118,6 +129,26 @@ pub enum UserCmd {
     Create { id: String },
     Ls,
     Rm { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RepoCmd {
+    /// Escrow recipients: X25519 public keys every new user key is sealed to
+    #[command(subcommand)]
+    Escrow(EscrowCmd),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EscrowCmd {
+    /// Make an escrow key pair: the private key goes to --out (mode 0600), the public key is printed
+    Keygen {
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
+    /// Add a recipient (base64 X25519 public key); users created afterwards are sealed to it
+    Add { public_key: String },
+    /// List the recipients
+    Ls,
 }
 
 #[derive(Debug, Subcommand)]
@@ -129,8 +160,14 @@ pub enum AppCmd {
         user: String,
         app: String,
         /// Read credentials from stdin (a token, or JSON); never echoed
-        #[arg(long)]
+        #[arg(long, conflicts_with = "login")]
         stdin: bool,
+        /// Log in through the login browser: each link is printed on stdout as a JSON line
+        #[arg(long)]
+        login: bool,
+        /// Give up on the login after this long (default: the catalog's run timeout, else 30m)
+        #[arg(long, value_parser = parse_run_timeout, requires = "login")]
+        run_timeout: Option<std::time::Duration>,
     },
     /// Live health check: ready | needs_login | expired
     Status { user: String, app: Option<String> },
@@ -242,6 +279,7 @@ impl Command {
             Command::Profile(_) => "profile",
             Command::User(_) => "user",
             Command::App(_) => "app",
+            Command::Repo(_) => "repo",
             Command::Exec { .. } => "exec",
         }
     }
@@ -260,6 +298,7 @@ impl Command {
             // status and exec write back credentials a tool refreshed
             Command::App(a) => !matches!(a, AppCmd::Ls { .. }),
             Command::Exec { .. } => true,
+            Command::Repo(RepoCmd::Escrow(e)) => matches!(e, EscrowCmd::Add { .. }),
             _ => false,
         }
     }
@@ -479,6 +518,11 @@ async fn dispatch(cli: Cli) -> Result<Outcome> {
     if cli.cmd.is_write() && s.readonly {
         return Err(CarryError::ReadOnly(s.profile.clone().unwrap_or_default()));
     }
+    if cli.cmd.is_write() && s.master_key.is_none() && s.escrow_key.is_some() {
+        return Err(CarryError::Refused(
+            "an escrow key alone opens users read-only; writes need a master key".into(),
+        ));
+    }
 
     if matches!(
         cli.cmd,
@@ -635,10 +679,21 @@ async fn dispatch(cli: Cli) -> Result<Outcome> {
         },
         Command::App(a) => match a {
             AppCmd::Ls { user } => crate::users::app_ls(&s, &user).await?,
-            AppCmd::Configure { user, app, stdin } => {
+            AppCmd::Configure {
+                user,
+                app,
+                stdin,
+                login,
+                run_timeout,
+            } => {
+                if login {
+                    return Ok(Outcome::Json(
+                        crate::users::configure_login(&s, &user, &app, run_timeout).await?,
+                    ));
+                }
                 if !stdin {
                     return Err(CarryError::Usage(
-                        "app configure needs --stdin (browser login is not in this version)".into(),
+                        "app configure needs --stdin or --login".into(),
                     ));
                 }
                 use std::io::IsTerminal;
@@ -658,12 +713,20 @@ async fn dispatch(cli: Cli) -> Result<Outcome> {
             }
             AppCmd::Rm { user, app, force } => crate::users::app_rm(&s, &user, &app, force).await?,
         },
-        Command::Exec { user, app, args } => {
-            match crate::users::exec(&s, &user, &app, args).await? {
-                crate::users::ExecResult::Exit(c) => return Ok(Outcome::Exit(c)),
-                crate::users::ExecResult::Json(v) => v,
-            }
-        }
+        Command::Exec {
+            user,
+            app,
+            run_timeout,
+            args,
+        } => match crate::users::exec(&s, &user, &app, args, run_timeout).await? {
+            crate::users::ExecResult::Exit(c) => return Ok(Outcome::Exit(c)),
+            crate::users::ExecResult::Json(v) => v,
+        },
+        Command::Repo(RepoCmd::Escrow(e)) => match e {
+            EscrowCmd::Keygen { out } => crate::users::escrow_keygen(&out)?,
+            EscrowCmd::Add { public_key } => crate::users::escrow_add(&s, &public_key).await?,
+            EscrowCmd::Ls => crate::users::escrow_ls(&s).await?,
+        },
         Command::Profile(_) => unreachable!("handled above"),
     };
     Ok(Outcome::Json(v))

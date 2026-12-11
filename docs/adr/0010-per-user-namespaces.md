@@ -15,8 +15,11 @@ carry is becoming the interface for per-user CLI credentials: the caller names a
 
 ## Consequences
 - `user rm` / `app rm` meet "no object remains" without a GC, and the key goes with the data.
-- Escrow: each user key is also sealed under the repo data key, which every repo master key
-  (escrow included) wraps, so losing the primary master key does not lose the users.
+- Escrow: each new user key is also sealed to every escrow recipient listed in the repo config
+  (X25519 public keys, sealed-box style, bound to the user id). The escrow private key alone opens
+  those users, read-only. Master keys do not open seals, so another master key in the repo
+  config, a read-only profile's included, does not open users it did not create. The recipient
+  list carries a MAC under the repo data key, so a bucket writer cannot add a recipient.
 - `user rm` / `app rm` hold the account leases while deleting and delete every object version,
   so "no object remains" holds on versioned buckets and against a racing write-back.
 - This departs from the issue's wording, "one state per user (`u-<id>`)". The user still has exactly one state, `u-<id>`; its credentials live in per-account states inside the user's namespace.

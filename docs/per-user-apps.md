@@ -12,9 +12,11 @@ carry is the interface and keeps no state of its own. The caller names the user 
 carry user create|ls|rm <id>
 carry app ls <id>
 carry app configure <id> <app>[@account] --stdin     # a token, or JSON; never echoed
+carry app configure <id> <app>[@account] --login     # through the login browser; links on stdout
 carry app status <id> [<app>[@account]]              # ready | needs_login | expired
 carry app rm <id> <app>[@account] [--force]          # revoke where supported, then delete
-carry exec <id> <app>[@account] -- <args>            # restore, run, write back if changed, wipe
+carry exec <id> <app>[@account] [--run-timeout 30m] -- <args>  # restore, run, write back if changed, wipe
+carry repo escrow keygen --out <file> | add <pubkey> | ls      # escrow recipients
 ```
 
 The account defaults to `default`. Result shapes and exit codes are in [cli-contract.md](cli-contract.md).
@@ -57,12 +59,23 @@ included" and "deleting the state destroys the key" by construction. One state p
   id, so a key record copied over another user's prefix does not open there (`bad_key`).
 - Manifests are sealed with the state name `<app>.<account>` as associated data, so a manifest
   cannot be swapped between accounts.
-- Escrow: the record also holds the user key sealed under the repo data key (associated data
-  binds the user id). The repo data key is wrapped by every master key in the repo `config`,
-  escrow keys included, so a caller holding only an escrow key still opens every user created
-  after this change. Sealing under the repo key, rather than wrapping once per escrow key, is
-  needed because `user create` sees only the caller's master key, not the escrow keys.
-  Records written before this change have no seal and open only with the original key.
+- Escrow: the repo `config` lists escrow recipients, X25519 public keys added with
+  `carry repo escrow add <pubkey>` (`carry repo escrow keygen --out <file>` makes a pair, writes the
+  private key to the file with mode 0600 and prints only the public key; `ls` lists them).
+  `user create` seals the new user key to each recipient: a fresh ephemeral X25519 key per seal,
+  HKDF-SHA256 over the shared secret with both public keys in the info, then XChaCha20-Poly1305
+  with the user id as associated data. It needs no escrow private key.
+- The escrow private key alone (`CARRY_ESCROW_KEY` / `CARRY_ESCROW_KEY_FILE`, no `CARRY_KEY`) opens
+  a user, read-only: carry refuses writes without a master key. Master keys never open seals, so
+  a second master key wrapped in the repo config opens the repo but not users created under
+  another master key. A read-only profile is a command restriction, not a key boundary: a profile
+  holding the creator's master key still opens that user's data.
+- The repo config is not otherwise authenticated, and anyone with bucket write could add a
+  recipient and read every later user. The list therefore carries a MAC under the repo data key
+  (`escrow_mac`), and `user create` and `escrow add` refuse a list that fails it. Any holder of a
+  master key that opens the repo can still add a recipient.
+- A user created before a recipient was added has no seal for it; there is no rekey. A
+  second-round record's seal under the repo key is ignored.
 - Per-user commands refuse an unencrypted repo.
 - `user rm` deletes the key record first: if the purge stops halfway, what is left is
   ciphertext nobody can open, and re-running `user rm` finishes it.
@@ -137,6 +150,25 @@ What the check changed:
   `~/.aws/cli/cache` (HOME, scratch), so an SSO session is re-derived each run; kubectl exec
   plugins (EKS, GKE) cache tokens under `~/.kube` (HOME, scratch).
 
+#### Network-blocked, on Linux
+
+The same script ran in a Debian bookworm container with `--network none` (only `lo`). Every CLI
+was wrapped in `strace -f` (connect, sendto, sendmsg), and a stub DNS server on 127.0.0.1
+logged the names asked and answered NXDOMAIN. Versions (linux/arm64, 2026-12-11): gh 2.106.1,
+aws 2.43.7, az 2.94.1, gcloud 595.0.0, kubectl v1.37.4.
+
+| CLI | reads the carried config | tried to dial out |
+|---|---|---|
+| gh | yes | no |
+| aws | yes (both files) | no |
+| az | yes | yes: `az version` looked up `azcliprod.blob.core.windows.net` (its version check) |
+| gcloud | yes | yes: `gcloud version` looked up `metadata.google.internal` (its GCE probe, cached in `gce`) |
+| kubectl | yes | no |
+
+Both attempts failed at DNS, and both commands still succeeded and read the carried config. The
+macOS runs above had network access, so these calls went out there. Reproduce with
+`scripts/catalog-check-netblocked.sh`.
+
 The signed override state in the bucket is not implemented. The proposed form is
 `catalog/override.json`, signed with the tool publisher key and verified against
 `CARRY_TOOL_PUBKEY` like tool metadata. An unsigned override would let anyone with bucket write
@@ -159,6 +191,17 @@ choose the binary that receives a user's credentials.
    of that go `HOME`/`TMPDIR` in the sandbox, the catalog's config vars, and the account's stored
    secret env. The caller's `CARRY_*`, the bucket's `AWS_*` and token vars such as `GH_TOKEN` never
    reach the tool. Signals are forwarded.
+   The run timeout (`--run-timeout`, else the catalog's `run_timeout_secs`, else 30 min) ends a
+   hung tool: SIGTERM, then SIGKILL 10 s later. A non-interactive run (`--json`, or stdin not a
+   terminal) puts the tool in its own process group and signals the group, so what it started
+   goes too. An interactive run stays in carry's group (a background group cannot read the
+   terminal), and only the tool is signalled. A tool that exits within the grace period goes
+   through steps 5 to 7 as usual. A tool that had to be SIGKILLed is never written back, and its
+   dir is wiped. The lease is released either way. `--json` reports `timed_out` and `killed`;
+   without `--json` the exit code is 124, as with timeout(1). carry ends the wait on the tool's
+   exit, not its pipes: output that a grandchild keeps open is cut 2 s after the tool exits.
+   carry waits without reaping first and sends no signal once the tool is reaped, so a reused
+   pid is never hit.
 5. Snapshot `cfg/`: regular files under the app's config paths, minus ignored paths, owner
    permission bits only. Then wipe the directory before anything else can fail. A drop guard
    also wipes it on every error path and on panic.
@@ -182,9 +225,13 @@ unlocked. Every per-user command (`user`, `app`, `exec`) starts by sweeping the 
 exec dir whose lock it can take, or that has no lock file, has no live owner and is wiped, never
 written back. A staging dir without a lock file is left alone for 60 s (it is being created);
 a lock file that cannot be opened for any other reason leaves the dir alone. A lock, unlike a pid
-check, is right across pid namespaces and when every run is pid 1. Limits: `flock` on a network
-filesystem is not reliable, so the exec base should be local (tmpfs); the sweep runs only when
+check, is right across pid namespaces and when every run is pid 1. The sweep runs only when
 carry next runs on that machine (a container's `/dev/shm` goes with the container anyway).
+
+**The exec base must be a local filesystem**: tmpfs or a local disk, never NFS, SMB or a FUSE
+mount. The sweep relies on `flock`, which network filesystems do not implement reliably, so a
+live run's dir could be wiped or a dead one kept. The dir also holds credentials in plaintext,
+which must not cross a network. carry does not check the filesystem type.
 
 Token-loss window: a lease held by the killed run expires after 15 s. If the tool had already
 refreshed a rotating token at the provider, that new token died with the exec dir; the bucket
@@ -227,24 +274,45 @@ the current objects and fails `refused`, saying older versions may remain. A sto
 versions API (`NotImplemented`) is treated as having none. A versioned bucket with Object Lock cannot be
 purged by anyone before retention ends; do not use one for credentials.
 
-## Login browser seam (next step, not built)
+## Login through the login browser
 
-`app configure <id> <app>[@account] --login` will run the catalog's login command in the sandbox
-under the account lease. It will stream JSONL on stdout, one event per line, ending with `done`
-or `error`:
+`app configure <id> <app>[@account] --login` runs the catalog's login command under the login
+browser (`CARRY_LOGIN_BROWSER`, else `xbrowser` on PATH):
 
 ```text
-{"event":"started","app":"gh","account":"work"}
-{"event":"link","url":"https://github.com/login/device","code":"ABCD-1234"}
-{"event":"waiting"}
-{"event":"done","status":"ready","version":3}
+<browser> run --json --allow-domains <login_domains> --max-sessions <N> -- <tool> <login args>
 ```
 
-A per-app adapter turns the tool's output into `link` events. For example, gh prints a one-time
-code and a URL; apl prints its sign-in URL. The browser
-(xbrowser) consumes the `link` events, and carry writes back on success. Tests will use a fake
-OAuth provider with device flow and loopback/PKCE (xbrowser's suite has one to reuse), and fake
-CLIs.
+`N` is `CARRY_LOGIN_MAX_SESSIONS` (default 4). The command runs in a fresh private exec dir with
+the same env rules as `exec` (sandbox HOME, the app's config vars; on a re-login, the account's
+stored secret env). The browser is spawned from the dedicated per-run thread (exec step 4) and
+runs under the run timeout (`--run-timeout`, else the catalog's, else 30 min).
+
+carry treats the browser's stdout as untrusted: it parses each line, reads only the fields it
+needs, and ignores everything else, including lines it cannot parse. For each link the browser
+reports, carry prints one line of its own on stdout, rebuilt from those fields, then the usual
+envelope:
+
+```text
+{"event":"link","url":"https://...","expires_at":"...","session":"..."}
+{"ok":true,"result":{"user":"alice","app":"gh","account":"work","version":1,"login":true}}
+```
+
+With `--json` this is the one command whose stdout has more than one line: link lines first, the
+envelope last. The browser's stderr is drained and never printed.
+
+The login counts only if the browser reported success and exited 0 within the run timeout. carry
+then snapshots the config dir (exec step 5), refuses an empty one (`invalid`), and stores it. A
+first login commits create-if-absent and takes no lease, because a lease object would outlive a
+killed carry. A re-login takes the account lease and commits on top of the current version
+(CAS). Anything else (an error, a closed browser, a timeout, a full session cap) stores nothing
+and wipes the dir: `refused`, or `conflict` for the session cap (retry later). A carry killed
+mid-login leaves only its exec dir, which the next carry sweeps, and the browser dies with the
+spawning thread.
+
+The catalog's `login_domains` lists the hosts the browser may load (`*.name` matches
+subdomains). An app without any has no browser login in carry (`usage`). CI drives a fake
+browser script; the joined end-to-end test lives with the browser.
 
 When carry drives xbrowser itself, it follows xbrowser's versioned JSON contract: one event
 per line, a `link` event carrying the URL, and exactly one terminal line, which carry maps to
@@ -255,9 +323,7 @@ per line, a `link` event carrying the URL, and exactly one terminal line, which 
 - xbrowser exits when its parent dies (`PR_SET_PDEATHSIG` plus a getppid poll). carry spawns it
   from the dedicated per-run thread described under exec step 4, so a long, idle login survives
   and killing carry ends the browser (test t17 checks both with a fake tool that sets the same
-  death signal).
-
-## Bundle tools (design only)
+  death signal).## Bundle tools (design only)
 
 Implementation deferred; this is the design against the engine's bundle format. The login
 browser engine ships as a deterministic gzip tarball (`chrome` at the root, `licenses/`) plus
@@ -287,16 +353,24 @@ reference consumer keeps a content-addressed cache and re-verifies on reuse. The
 
 ## Open questions
 
-Decided and built in the second round: escrow covers user keys, rm deletes every version, rm
-holds the account leases, stale exec dirs are swept, the catalog was checked against the real
-CLIs. Still open:
+Decided and built in the second round: rm deletes every version, rm holds the account leases,
+stale exec dirs are swept, the catalog was checked against the real CLIs. Third round: an exec run
+timeout, escrow to X25519 recipients, the login seam, network-blocked probes. Still open:
 
-- **Escrow keys have no CLI.** ADR 0004 allows several wrapped master keys in the repo `config`,
-  but no command adds one; today an escrow key is added by hand. Users created before the escrow
-  seal need a `user rekey` (not built) to gain one.
+- **Escrow.** Users created before a recipient was added have no seal for it, and there is no
+  `user rekey` (no real repo has users yet). Anyone holding a master key that opens the repo can
+  add a recipient; the MAC stops only a bucket writer without one. Escrow access is read-only;
+  moving a user onto a new master key is not built.
 - **Tool resolution.** `exec` resolves the tool on PATH; it is not yet wired to the signed tool
   store (ADR 0006).
-- **Long runs.** A long `exec` of a rotating app holds the account lease for its whole run.
+- **Status and revoke under the run timeout.** `app status` and rm's revoke run the tool with
+  the app's run timeout (the catalog's, else 30 min); they have no flag for it yet.
+- **Login coverage.** gh, aws and az have login domains. aws needs an SSO profile already in the
+  account; gcloud's `--no-launch-browser` flow wants a code pasted back on stdin, which carry does
+  not drive yet; kubectl and apl have no login domains in the catalog. The aws and az lists are
+  best effort, unverified against a real login.
+- **Dial-outs under exec.** az's version check and gcloud's GCE probe (see the network-blocked
+  check) also run under `carry exec`; the catalog does not turn them off yet.
 - **apl.** The entry follows apl's stateless-mode contract and is tested against a fake apl. The
   installed apl build predates that mode, so the entry is unverified against a real binary, and
   its `XDG_DATA_HOME` may hold large non-credential data that needs an ignore list.

@@ -13,7 +13,7 @@ use futures::TryStreamExt;
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path as OPath;
 use object_store::{ObjectStore, PutPayload};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -30,6 +30,11 @@ tok=$(sed -n 's/^ *oauth_token: *//p' "$hosts" 2>/dev/null | head -n 1)
 date > "$GH_CONFIG_DIR/state.yml"
 case "$1" in
 auth)
+  if [ "$2" = "login" ]; then
+    # what a completed device-flow login leaves (gh's post-migration layout)
+    printf 'github.com:\n    users:\n        carry:\n            oauth_token: fake-login-token\n    git_protocol: https\n    user: carry\n    oauth_token: fake-login-token\n' > "$hosts"
+    echo "! First copy your one-time code: FAKE-CODE"; exit 0
+  fi
   if [ -z "$tok" ] || [ "$tok" = "nologin" ]; then
     echo "You are not logged into any GitHub hosts. To log in, run: gh auth login" >&2; exit 1
   fi
@@ -65,6 +70,17 @@ idle)
   exec sleep "$2";;
 fail) echo "failing on purpose" >&2; exit 7;;
 crash) kill -9 $$;;
+termok)
+  # hangs, but on SIGTERM saves a refreshed token and exits 0 (inside the grace period)
+  echo $$ > "$here/../hang.pid"
+  trap 'printf "github.com:\n    oauth_token: fake-saved-on-term\n" > "$hosts"; exit 0' TERM
+  while :; do sleep 1; done;;
+ignoreterm)
+  # hangs and ignores SIGTERM, having half-written its config: must be SIGKILLed, never written back
+  echo $$ > "$here/../hang.pid"
+  trap '' TERM
+  printf "github.com:\n    oauth_token: fake-half-writ" > "$hosts"
+  while :; do sleep 1; done;;
 esac
 echo "fake gh: unknown command $*" >&2; exit 64
 "#;
@@ -83,8 +99,55 @@ refresh)
   printf '%s' "$new" > "$f"
   echo "rotated"; exit 0;;
 show) cat "$f"; exit 0;;
+hang)
+  echo $$ > "$here/../hang.pid"
+  trap '' TERM
+  printf 'fake-hung-token' > "$f"
+  while :; do sleep 1; done;;
 esac
 echo "fake az: unknown command $*" >&2; exit 64
+"#;
+
+/// Fake login browser: emits contract v1 JSON lines, runs the login command it is given
+/// after `--`. The mode is read from `xb.mode` next to it (the env is cleared). Where setpriv
+/// exists it re-execs itself with a death signal, so it dies with the thread that spawned it.
+const FAKE_XB: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+if [ "$XB_PDEATH" != "1" ] && command -v setpriv >/dev/null 2>&1; then
+  XB_PDEATH=1 exec setpriv --pdeathsig TERM "$0" "$@"
+fi
+mode=$(cat "$here/xb.mode" 2>/dev/null || echo ok)
+printf '%s\n' "$@" > "$here/../xb.args"
+[ "$1" = run ] || exit 2
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done; shift
+n=0
+ev() { n=$((n+1)); printf '{"v":1,"seq":%d,"ts":"2026-12-11T00:00:00.000Z","event":"%s"%s}\n' "$n" "$1" "$2"; }
+case "$mode" in maxs)
+  ev error ',"code":"max_sessions","message":"cap"'; ev closed ',"reason":"max_sessions","code":125,"signal":null'; exit 125;;
+esac
+# carry must ignore what it does not know, and pass nothing through
+ev unknown_to_carry ',"data":"fake-login-token"'
+echo "not json"
+ev link ',"session":"s_fake","url":"https://login.example.test/s/s_fake?t=fake-link-1","expires_at":"2026-12-11T00:05:00Z","extra":"dropped"'
+case "$mode" in
+ok|slow)
+  [ "$mode" = slow ] && sleep 4
+  "$@" >/dev/null 2>&1; rc=$?
+  if [ $rc -eq 0 ]; then ev done ',"code":0'; exit 0; fi
+  ev closed ',"reason":"fake_child","code":'$rc',"signal":null'; exit $rc;;
+error)
+  ev error ',"code":"fake_failure","message":"fake"'; ev closed ',"reason":"error","code":125,"signal":null'; exit 125;;
+closed)
+  "$@" >/dev/null 2>&1   # credentials written, but the browser timed out: not stored
+  ev closed ',"reason":"fake_timeout","code":124,"signal":null'; exit 124;;
+lie)
+  ev done ',"code":0'; exit 0;;
+hang)
+  "$@" >/dev/null 2>&1
+  echo $$ > "$here/../xb.pid"
+  while :; do sleep 1; done;;
+esac
+exit 2
 "#;
 
 /// Fake apl in its stateless mode: refuses to start without APL_STATELESS=1, an
@@ -226,6 +289,7 @@ impl H {
         write_exe(&bin.join("az"), FAKE_AZ);
         write_exe(&bin.join("gcloud"), FAKE_GCLOUD);
         write_exe(&bin.join("apl"), FAKE_APL);
+        write_exe(&bin.join("xbrowser"), FAKE_XB);
         // CARRY_TEST_EXEC_BASE=/dev/shm puts the exec dirs on tmpfs (the Linux default).
         let exec = match std::env::var("CARRY_TEST_EXEC_BASE") {
             Ok(b) => PathBuf::from(b).join(format!(
@@ -1155,8 +1219,10 @@ fn t10_json_contract_one_envelope_no_prompts_exit_codes() {
             "account",
             "app",
             "exit_code",
+            "killed",
             "stderr",
             "stdout",
+            "timed_out",
             "user",
             "version",
             "written_back"
@@ -1724,4 +1790,408 @@ fn t17_pdeathsig_tool_survives_idle_run_and_dies_with_carry() {
     kill_and_reap(tool);
     assert!(!survived, "the tool outlived carry");
     h.after(&home, &root, false);
+}
+
+// ---------- 19 ----------
+
+/// The last JSON line on stdout (configure --login prints link lines before it).
+fn last_envelope(o: &Output) -> Value {
+    let s = String::from_utf8_lossy(&o.stdout);
+    let last = s.trim().lines().last().unwrap_or("");
+    serde_json::from_str(last).unwrap_or_else(|_| {
+        panic!(
+            "no JSON envelope on stdout: {s} / stderr: {}",
+            String::from_utf8_lossy(&o.stderr)
+        )
+    })
+}
+
+/// Run carry with a wall-clock watchdog: a carry that never ends (a missing kill) fails the
+/// test instead of hanging it. Kills the tool named by `pidf` too on the way out.
+fn run_watched(h: &H, args: &[&str], limit: u64, pidf: &Path) -> Output {
+    let (mut c, home, root) = h.command(args, &[]);
+    let child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(limit)) {
+        Ok(o) => {
+            h.after(&home, &root, true);
+            o.unwrap()
+        }
+        Err(_) => {
+            kill_and_reap(pid);
+            if let Ok(t) = std::fs::read_to_string(pidf) {
+                kill_and_reap(t.trim().parse().unwrap_or(0));
+            }
+            panic!("carry did not end within {limit}s: the run timeout did not stop the tool");
+        }
+    }
+}
+
+/// exec --run-timeout: SIGTERM at the deadline, SIGKILL 10 s later. A tool that exits in
+/// the grace period is written back by the normal rules; one that had to be killed is not
+/// (its dir is wiped) and its process group is gone. The lease of a rotating account is
+/// released either way, so the next run and rm go straight through.
+#[test]
+fn t19_run_timeout_terms_then_kills_and_never_writes_back_a_killed_tool() {
+    let Some(h) = H::new("t19") else { return };
+    h.ok(&["user", "create", "alice"], None);
+    h.configure("alice", "gh", "fake-gh-token-t19");
+    let pidf = h.path("hang.pid");
+    // 1. exits on SIGTERM, saving a token: written back, timed_out, not killed
+    let t = std::time::Instant::now();
+    let o = run_watched(
+        &h,
+        &[
+            "--json",
+            "exec",
+            "--run-timeout",
+            "2s",
+            "alice",
+            "gh",
+            "--",
+            "termok",
+        ],
+        30,
+        &pidf,
+    );
+    let r = envelope(&o)["result"].clone();
+    assert_eq!(r["timed_out"], true, "{r}");
+    assert_eq!(r["killed"], false, "{r}");
+    assert_eq!(r["exit_code"], 0, "{r}");
+    assert_eq!(r["written_back"], true, "{r}");
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        t.elapsed()
+    );
+    let w = h.exec_json("alice", "gh", &["whoami"]);
+    assert_eq!(
+        line(w["stdout"].as_str().unwrap(), "token"),
+        "fake-saved-on-term"
+    );
+    let v = h.version("alice", "gh", "default").unwrap();
+    // 2. ignores SIGTERM, half-wrote its config: SIGKILLed after the grace, not written back
+    let _ = std::fs::remove_file(&pidf);
+    let t = std::time::Instant::now();
+    let o = run_watched(
+        &h,
+        &[
+            "--json",
+            "exec",
+            "--run-timeout",
+            "2s",
+            "alice",
+            "gh",
+            "--",
+            "ignoreterm",
+        ],
+        40,
+        &pidf,
+    );
+    let r = envelope(&o)["result"].clone();
+    assert_eq!(r["timed_out"], true, "{r}");
+    assert_eq!(r["killed"], true, "{r}");
+    assert_eq!(r["written_back"], false, "{r}");
+    assert!(
+        t.elapsed() >= std::time::Duration::from_secs(12),
+        "{:?}",
+        t.elapsed()
+    );
+    let tool: i32 = std::fs::read_to_string(&pidf)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!alive(tool), "the tool survived SIGKILL");
+    assert_eq!(h.version("alice", "gh", "default"), Some(v));
+    let w = h.exec_json("alice", "gh", &["whoami"]);
+    assert_eq!(
+        line(w["stdout"].as_str().unwrap(), "token"),
+        "fake-saved-on-term"
+    );
+    // 3. without --json the exit code is 124, like timeout(1)
+    let o = run_watched(
+        &h,
+        &["exec", "--run-timeout", "1s", "alice", "gh", "--", "termok"],
+        30,
+        &pidf,
+    );
+    assert_eq!(o.status.code(), Some(124));
+    // 4. a rotating account: the lease is released after a kill
+    h.configure(
+        "alice",
+        "az",
+        r#"{"files": {"az/msal_token_cache.json": "fake-rt-t19"}}"#,
+    );
+    let _ = std::fs::remove_file(&pidf);
+    let o = run_watched(
+        &h,
+        &[
+            "--json",
+            "exec",
+            "--run-timeout",
+            "1s",
+            "alice",
+            "az",
+            "--",
+            "hang",
+        ],
+        40,
+        &pidf,
+    );
+    assert_eq!(envelope(&o)["result"]["killed"], true);
+    let t = std::time::Instant::now();
+    let r = h.ok(
+        &["--timeout", "3", "exec", "alice", "az", "--", "show"],
+        None,
+    );
+    assert_eq!(r["stdout"], "fake-rt-t19", "{r}");
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(3),
+        "waited for a lease"
+    );
+    h.ok(
+        &["--timeout", "3", "app", "rm", "alice", "az", "--force"],
+        None,
+    );
+}
+
+// ---------- 20 ----------
+
+fn xb_mode(h: &H, mode: &str) {
+    std::fs::write(h.path("bin/xb.mode"), mode).unwrap();
+}
+
+/// The bucket keys of one account (state, blobs, lease).
+fn account_keys(h: &H, user: &str, app: &str, account: &str) -> Vec<String> {
+    h.raw_keys("")
+        .into_iter()
+        .filter(|k| {
+            k.contains(&format!("users/{user}/")) && k.contains(&format!("{app}.{account}"))
+        })
+        .collect()
+}
+
+/// configure --login: the login browser runs the catalog's login command with --json,
+/// --allow-domains and --max-sessions. carry prints each link as a JSON line (only the
+/// fields it knows; nothing else the browser printed), then the envelope, and stores what
+/// the login wrote. On Linux the browser dies with the thread that spawned it, so a slow
+/// login passing also checks that carry's spawning thread lives for the whole run.
+#[test]
+fn t20_login_streams_links_and_stores_the_account() {
+    let Some(h) = H::new("t20") else { return };
+    h.ok(&["user", "create", "alice"], None);
+    xb_mode(&h, "ok");
+    let o = h.run(
+        &["--json", "app", "configure", "alice", "gh@work", "--login"],
+        None,
+        &[],
+    );
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        o.status.success(),
+        "{out} / {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let lines: Vec<Value> = out
+        .trim()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert_eq!(
+        lines[0],
+        json!({"event": "link", "url": "https://login.example.test/s/s_fake?t=fake-link-1",
+               "expires_at": "2026-12-11T00:05:00Z", "session": "s_fake"})
+    );
+    assert_eq!(lines[1]["ok"], true);
+    assert_eq!(lines[1]["result"]["version"], 1);
+    assert!(!contains(&o.stdout, b"fake-login-token") && !contains(&o.stderr, b"fake-login-token"));
+    let args = std::fs::read_to_string(h.path("xb.args")).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(
+        args[..8],
+        [
+            "run",
+            "--json",
+            "--allow-domains",
+            "github.com,*.github.com,*.githubassets.com,*.githubusercontent.com",
+            "--max-sessions",
+            "4",
+            "--",
+            "gh"
+        ]
+    );
+    assert!(args.contains(&"--insecure-storage"), "{args:?}");
+    let w = h.exec_json("alice", "gh@work", &["whoami"]);
+    assert_eq!(
+        line(w["stdout"].as_str().unwrap(), "token"),
+        "fake-login-token"
+    );
+    // no browser login for an app without login domains
+    let (code, ecode) = h.err(
+        &["app", "configure", "alice", "kubectl", "--login"],
+        None,
+        &[],
+    );
+    assert_eq!((code, ecode.as_str()), (2, "usage"));
+    if cfg!(target_os = "linux") && Command::new("setpriv").arg("--version").output().is_ok() {
+        xb_mode(&h, "slow");
+        let r = last_envelope(&h.run(
+            &["--json", "app", "configure", "alice", "gh@slow", "--login"],
+            None,
+            &[],
+        ));
+        assert_eq!(
+            r["ok"], true,
+            "the login browser died before the login ended: {r}"
+        );
+    }
+}
+
+// ---------- 21 ----------
+
+/// An error, a closed browser (even one whose command wrote credentials), a "done" with
+/// nothing written and a full session cap all store nothing and leave nothing behind.
+#[test]
+fn t21_login_error_closed_or_empty_stores_nothing() {
+    let Some(h) = H::new("t21") else { return };
+    h.ok(&["user", "create", "alice"], None);
+    for (mode, exit, code) in [
+        ("error", 4, "refused"),
+        ("closed", 4, "refused"),
+        ("lie", 4, "invalid"),
+        ("maxs", 5, "conflict"),
+    ] {
+        xb_mode(&h, mode);
+        let o = h.run(
+            &["--json", "app", "configure", "alice", "gh", "--login"],
+            None,
+            &[],
+        );
+        let v = last_envelope(&o);
+        assert_eq!(v["ok"], false, "{mode}: {v}");
+        assert_eq!(
+            (o.status.code(), v["error"]["code"].as_str()),
+            (Some(exit), Some(code)),
+            "{mode}: {v}"
+        );
+        assert!(!contains(&o.stdout, b"fake-login-token"), "{mode}");
+        assert!(
+            account_keys(&h, "alice", "gh", "default").is_empty(),
+            "{mode}: stored something"
+        );
+        assert_eq!(
+            h.ok(&["app", "ls", "alice"], None)["apps"],
+            json!([]),
+            "{mode}"
+        );
+    }
+}
+
+// ---------- 22 ----------
+
+/// carry SIGKILLed mid-login: the browser goes with it (Linux: the death signal), nothing
+/// reaches the bucket, and the next carry wipes the dir the login left.
+#[test]
+fn t22_killed_carry_mid_login_leaves_nothing() {
+    let Some(h) = H::new("t22") else { return };
+    h.ok(&["user", "create", "alice"], None);
+    xb_mode(&h, "hang");
+    let pidf = h.path("xb.pid");
+    let (mut c, home, root) = h.command(
+        &["--json", "app", "configure", "alice", "az", "--login"],
+        &[],
+    );
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let xb = wait_for_pid(&pidf);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    if cfg!(target_os = "linux") && Command::new("setpriv").arg("--version").output().is_ok() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while alive(xb) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let survived = alive(xb);
+        kill_and_reap(xb);
+        assert!(!survived, "the login browser outlived carry");
+    } else {
+        kill_and_reap(xb);
+    }
+    h.after(&home, &root, false);
+    assert!(account_keys(&h, "alice", "az", "default").is_empty());
+    let left = std::fs::read_dir(h.exec_dir()).unwrap().flatten().count();
+    assert_eq!(left, 1);
+    let o = h.run(&["--json", "app", "ls", "alice"], None, &[]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("wiped stale exec dir"));
+    assert_eq!(envelope(&o)["result"]["apps"], json!([]));
+}
+
+// ---------- 23 ----------
+
+/// Escrow recipients: keygen writes the private key to a file only; add/ls; users created
+/// after the add are sealed to it; the escrow key alone opens them read-only, not users
+/// created before; a recipient planted in the config without the repo key is refused.
+#[test]
+fn t23_escrow_recipient_opens_users_alone_and_read_only() {
+    let Some(h) = H::new("t23") else { return };
+    h.ok(&["user", "create", "bob"], None);
+    let keyf = h.path("escrow.key");
+    let g = h.ok(
+        &["repo", "escrow", "keygen", "--out", keyf.to_str().unwrap()],
+        None,
+    );
+    let sk = std::fs::read_to_string(&keyf).unwrap();
+    assert!(
+        !g.to_string().contains(sk.trim()),
+        "keygen printed the private key"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&keyf).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let pk = g["public_key"].as_str().unwrap().to_string();
+    assert_eq!(h.ok(&["repo", "escrow", "add", &pk], None)["added"], true);
+    assert_eq!(h.ok(&["repo", "escrow", "add", &pk], None)["added"], false);
+    let ls = h.ok(&["repo", "escrow", "ls"], None);
+    assert_eq!(ls["recipients"].as_array().unwrap().len(), 1);
+    assert_eq!(ls["recipients"][0]["key_id"], g["key_id"]);
+    h.ok(&["user", "create", "alice"], None);
+    h.configure("alice", "gh", "fake-gh-token-t23");
+    let esc = [
+        ("CARRY_KEY", ""),
+        ("CARRY_ESCROW_KEY_FILE", keyf.to_str().unwrap()),
+    ];
+    let r = h.ok_env(&["app", "ls", "alice"], None, &esc);
+    assert_eq!(r["apps"][0]["app"], "gh", "{r}");
+    // bob predates the recipient: no seal, no escrow
+    assert_eq!(h.err(&["app", "ls", "bob"], None, &esc).1, "bad_key");
+    // escrow alone is read-only
+    let (code, ecode) = h.err(&["exec", "alice", "gh", "--", "whoami"], None, &esc);
+    assert_eq!((code, ecode.as_str()), (4, "refused"));
+    // a recipient planted without the repo key: user create refuses to seal to it
+    let cfg = h.raw_get("config");
+    let mut v: Value = serde_json::from_slice(&cfg).unwrap();
+    let mut planted = v["escrow"][0].clone();
+    planted["key_id"] = json!("0000000000000000");
+    v["escrow"].as_array_mut().unwrap().push(planted);
+    h.raw_put("config", serde_json::to_vec(&v).unwrap());
+    assert_eq!(h.err(&["user", "create", "carol"], None, &[]).1, "invalid");
+    h.raw_put("config", cfg);
+    h.ok(&["user", "create", "carol"], None);
 }

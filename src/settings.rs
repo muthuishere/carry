@@ -78,6 +78,8 @@ pub struct Settings {
     pub secret_access_key: Option<String>,
     /// Base64 master key (32 bytes), from CARRY_KEY / CARRY_KEY_FILE / profile.
     pub master_key: Option<String>,
+    /// Base64 escrow private key (X25519), from CARRY_ESCROW_KEY / CARRY_ESCROW_KEY_FILE.
+    pub escrow_key: Option<String>,
     pub root: PathBuf,
     pub state: Option<String>,
     pub timeout_secs: u64,
@@ -103,6 +105,7 @@ impl std::fmt::Debug for Settings {
             .field("access_key_id", &red(&self.access_key_id))
             .field("secret_access_key", &red(&self.secret_access_key))
             .field("master_key", &red(&self.master_key))
+            .field("escrow_key", &red(&self.escrow_key))
             .field("root", &self.root)
             .field("state", &self.state)
             .field("timeout_secs", &self.timeout_secs)
@@ -264,6 +267,14 @@ impl Settings {
             }
         };
 
+        let escrow_key = if let Some(k) = env("CARRY_ESCROW_KEY") {
+            Some(k)
+        } else if let Some(f) = env("CARRY_ESCROW_KEY_FILE") {
+            Some(read_trimmed(&f, "escrow key")?)
+        } else {
+            None
+        };
+
         let signing_key = if let Some(k) = env("CARRY_TOOL_SIGNING_KEY") {
             Some(k)
         } else if let Some(f) = env("CARRY_TOOL_SIGNING_KEY_FILE") {
@@ -299,6 +310,7 @@ impl Settings {
             access_key_id: ak,
             secret_access_key: sk,
             master_key,
+            escrow_key,
             root: env("CARRY_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT)),
