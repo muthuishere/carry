@@ -20,6 +20,7 @@ use crate::error::{CarryError, Result};
 use crate::model::{Entry, EntryKind, Head, Manifest, FORMAT_VERSION, INLINE_MAX};
 use crate::repo::{Lease, Repo};
 use crate::settings::Settings;
+use crate::store::Store;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::Bytes;
@@ -70,6 +71,11 @@ struct UserKeyRecord {
     user: String,
     cipher: String,
     wrapped_keys: Vec<WrappedKey>,
+    /// The user key sealed under the repo data key (bound to the user id). The repo key is
+    /// wrapped by every master key in the repo config, escrow keys included, so losing the
+    /// primary master key does not lose the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    escrow: Option<String>,
     created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -152,6 +158,19 @@ fn user_prefix(id: &str) -> String {
     format!("users/{id}")
 }
 
+/// A new user's key record: the key wrapped by the master key, and sealed under the
+/// repo key for the escrow keys.
+fn key_record(main: &Repo, mk: &MasterKey, id: &str, dk: &DataKey) -> UserKeyRecord {
+    UserKeyRecord {
+        format: FORMAT_VERSION,
+        user: id.to_string(),
+        cipher: "xchacha20poly1305+zstd".into(),
+        wrapped_keys: vec![dk.wrap_bound(mk, id)],
+        escrow: main.data_key().map(|rk| rk.seal_key(dk, id)),
+        created_at: chrono::Utc::now(),
+    }
+}
+
 async fn unwrap_user(main: &Repo, mk: &MasterKey, id: &str, raw: &[u8]) -> Result<Repo> {
     let rec: UserKeyRecord = serde_json::from_slice(raw)
         .map_err(|e| CarryError::Invalid(format!("user key record: {e}")))?;
@@ -160,7 +179,19 @@ async fn unwrap_user(main: &Repo, mk: &MasterKey, id: &str, raw: &[u8]) -> Resul
             "key record under users/{id} names another user"
         )));
     }
-    let dk = DataKey::unwrap_bound(&rec.wrapped_keys, mk, id)?;
+    let dk = if rec.wrapped_keys.iter().any(|w| w.kid == mk.key_id()) {
+        DataKey::unwrap_bound(&rec.wrapped_keys, mk, id)?
+    } else {
+        // Another master key (escrow) opened the repo: reach the user key through the repo key.
+        match (&rec.escrow, main.data_key()) {
+            (Some(sealed), Some(rk)) => rk.open_key(sealed, id)?,
+            _ => {
+                return Err(CarryError::BadKey(
+                    "master key does not match this user's key record".into(),
+                ))
+            }
+        }
+    };
     Ok(Repo::with_cipher(
         main.store.scoped(&user_prefix(id)),
         main.config.clone(),
@@ -202,13 +233,7 @@ pub async fn user_create(s: &Settings, id: &str) -> Result<Value> {
             break;
         }
         let dk = DataKey::generate();
-        let rec = UserKeyRecord {
-            format: FORMAT_VERSION,
-            user: id.to_string(),
-            cipher: "xchacha20poly1305+zstd".into(),
-            wrapped_keys: vec![dk.wrap_bound(&mk, id)],
-            created_at: chrono::Utc::now(),
-        };
+        let rec = key_record(&main, &mk, id, &dk);
         let body = serde_json::to_vec_pretty(&rec)
             .map_err(|e| CarryError::Internal(anyhow::anyhow!(e)))?;
         if store.put_if_absent(USER_KEY, Bytes::from(body)).await? {
@@ -256,7 +281,20 @@ pub async fn user_ls(s: &Settings) -> Result<Value> {
 
 /// Delete every object under a store prefix; `first` goes first (the key record, so a
 /// partial failure leaves only ciphertext nobody can open). Returns the number deleted.
-async fn purge(store: &crate::store::Store, first: Option<&str>) -> Result<usize> {
+/// Delete everything under `store`: `first` first (the user key, so a racing write-back
+/// finds the user gone), then every object but the given leases (still held, so no
+/// write-back lands meanwhile), then the leases, then every old version and delete marker.
+async fn purge(
+    store: &Store,
+    first: Option<&str>,
+    leases: Vec<(LeaseGuard, String)>,
+) -> Result<usize> {
+    if store.prefix().trim_matches('/').is_empty() {
+        return Err(CarryError::Internal(anyhow::anyhow!(
+            "refusing to purge an empty prefix"
+        )));
+    }
+    let keep: std::collections::BTreeSet<String> = leases.iter().map(|(_, k)| k.clone()).collect();
     let mut n = 0;
     if let Some(k) = first {
         if store.exists(k).await? {
@@ -265,23 +303,36 @@ async fn purge(store: &crate::store::Store, first: Option<&str>) -> Result<usize
         }
     }
     for _ in 0..3 {
-        let keys = store.list("").await?;
+        let keys: Vec<String> = store
+            .list("")
+            .await?
+            .into_iter()
+            .filter(|k| !keep.contains(k))
+            .collect();
         if keys.is_empty() {
-            return Ok(n);
+            break;
         }
         for k in keys {
             store.delete(&k).await?;
             n += 1;
         }
     }
-    let left = store.list("").await?.len();
-    if left == 0 {
-        Ok(n)
-    } else {
-        Err(CarryError::Conflict(format!(
-            "{left} objects reappeared during delete (a concurrent writer?)"
-        )))
+    for (g, k) in leases {
+        g.abandon().await;
+        if store.exists(&k).await? {
+            store.delete(&k).await?;
+            n += 1;
+        }
     }
+    let left = store.list("").await?.len();
+    if left != 0 {
+        return Err(CarryError::Conflict(format!(
+            "{left} objects reappeared during delete (a concurrent writer?)"
+        )));
+    }
+    // On a versioned bucket a delete only adds a delete marker: remove every version too.
+    n += store.purge_versions().await?.unwrap_or(0);
+    Ok(n)
 }
 
 pub async fn user_rm(s: &Settings, id: &str) -> Result<Value> {
@@ -291,16 +342,39 @@ pub async fn user_rm(s: &Settings, id: &str) -> Result<Value> {
     require_encrypted(&main)?;
     let store = main.store.scoped(&user_prefix(id));
     // Only someone holding the master key may delete: the key record must open.
+    let mut held: Vec<(LeaseGuard, Account)> = Vec::new();
     match store.get_opt(USER_KEY).await? {
         Some(raw) => {
-            unwrap_user(&main, &mk, id, &raw).await?;
+            let uc = UserCtx {
+                repo: unwrap_user(&main, &mk, id, &raw).await?,
+            };
+            // Hold every account's lease, so no write-back lands while the user is deleted
+            // (a write-back that starts later finds the key gone and writes nothing).
+            for a in accounts_of(&uc).await? {
+                match LeaseGuard::acquire(&a.repo, &a.state, timeout(s)).await {
+                    Ok(g) => held.push((g, a)),
+                    Err(e) => {
+                        for (g, _) in held {
+                            g.release().await;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
         }
         None if store.list("").await?.is_empty() => {
             return Err(CarryError::NotFound(format!("user '{id}'")))
         }
         None => {} // half-deleted user: finish the purge
     }
-    let deleted = purge(&store, Some(USER_KEY)).await?;
+    let leases = held
+        .into_iter()
+        .map(|(g, a)| {
+            let k = format!("apps/{}/{}/refs/{}/lease", a.app.name, a.name, a.state);
+            (g, k)
+        })
+        .collect();
+    let deleted = purge(&store, Some(USER_KEY), leases).await?;
     Ok(json!({"user": id, "deleted": deleted}))
 }
 
@@ -311,6 +385,8 @@ pub struct Account {
     pub name: String,
     pub repo: Repo,
     pub state: String,
+    /// The user's namespace, to check the user still exists before writing.
+    user_store: Store,
 }
 
 fn account(uc: &UserCtx, app: &'static App, name: &str) -> Account {
@@ -319,10 +395,22 @@ fn account(uc: &UserCtx, app: &'static App, name: &str) -> Account {
         name: name.to_string(),
         repo: uc.repo.scoped(&format!("apps/{}/{name}", app.name)),
         state: format!("{}.{name}", app.name),
+        user_store: uc.repo.store.clone(),
     }
 }
 
 impl Account {
+    /// Called under the account lease before any write: a user deleted meanwhile
+    /// (`user rm` holds every lease, then deletes the key first) gets nothing written.
+    async fn ensure_user(&self) -> Result<()> {
+        if self.user_store.exists(USER_KEY).await? {
+            Ok(())
+        } else {
+            Err(CarryError::NotFound(
+                "the user was deleted during this run; nothing written".into(),
+            ))
+        }
+    }
     fn label(&self) -> String {
         format!("{}@{}", self.app.name, self.name)
     }
@@ -381,7 +469,7 @@ fn holder_id() -> String {
 }
 
 /// A held account lease, renewed in the background until released.
-struct LeaseGuard {
+pub(crate) struct LeaseGuard {
     repo: Repo,
     lease: Arc<tokio::sync::Mutex<Lease>>,
     lost: Arc<AtomicBool>,
@@ -437,6 +525,32 @@ impl LeaseGuard {
     }
     fn held(&self) -> bool {
         !self.lost.load(Ordering::SeqCst)
+    }
+    /// Stop renewing without touching the store (the caller deletes the lease object).
+    async fn abandon(self) {
+        self.renew.abort();
+        // the renew task holds this lock while it writes; once we have it, none is in flight
+        let _l = self.lease.lock().await;
+    }
+    /// Release, or, when the user or the account is gone (`user rm` / `app rm` won the
+    /// race, or a first configure failed), delete the lease object and its versions so
+    /// nothing is left under the deleted prefix.
+    async fn finish(self, a: &Account) {
+        let gone = match a.user_store.exists(USER_KEY).await {
+            Ok(false) => true,
+            Ok(true) => matches!(a.repo.read_head(&a.state).await, Ok(None)),
+            Err(_) => false,
+        };
+        match gone {
+            true => {
+                let store = self.repo.store.clone();
+                let key = format!("refs/{}/lease", a.state);
+                self.abandon().await;
+                let _ = store.delete(&key).await;
+                let _ = store.purge_versions().await;
+            }
+            false => self.release().await,
+        }
     }
     async fn release(self) {
         self.renew.abort();
@@ -598,6 +712,9 @@ struct ConfigureInput {
     token: Option<String>,
     #[serde(default)]
     host: Option<String>,
+    /// The account's login name (gh needs one in hosts.yml; default "carry").
+    #[serde(default)]
+    login: Option<String>,
     // aws
     #[serde(default)]
     access_key_id: Option<String>,
@@ -674,11 +791,26 @@ pub fn parse_configure(app: &App, input: &[u8]) -> Result<Configured> {
             one_line("token", &token)?;
             let host = inp.host.take().unwrap_or_else(|| "github.com".into());
             one_line("host", &host)?;
+            let login = inp.login.take().unwrap_or_else(|| "carry".into());
+            if login.is_empty()
+                || !login
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(CarryError::Usage("login must be a GitHub user name".into()));
+            }
+            // The layout gh (2.40+) writes after its multi-account migration, byte for byte.
+            // Without a user name, gh migrates on first use by asking the GitHub API who the
+            // token belongs to, and every command fails when that call does (offline, or a
+            // bad token). config.yml's version marks the migration as done.
             files.insert(
                 "gh/hosts.yml".into(),
-                format!("{host}:\n    oauth_token: {token}\n    git_protocol: https\n")
-                    .into_bytes(),
+                format!(
+                    "{host}:\n    users:\n        {login}:\n            oauth_token: {token}\n    git_protocol: https\n    user: {login}\n    oauth_token: {token}"
+                )
+                .into_bytes(),
             );
+            files.insert("gh/config.yml".into(), b"version: \"1\"".to_vec());
         }
         Configure::AwsKeys if typed => {
             let (Some(ak), Some(sk)) = (inp.access_key_id.take(), inp.secret_access_key.take())
@@ -737,6 +869,12 @@ pub fn parse_configure(app: &App, input: &[u8]) -> Result<Configured> {
     if files.is_empty() && inp.env.is_empty() {
         return Err(CarryError::Usage("--stdin gave no credentials".into()));
     }
+    if let Some(miss) = app.required_env.iter().find(|k| !inp.env.contains_key(**k)) {
+        return Err(CarryError::Usage(format!(
+            "{} needs env.{miss} in the --stdin JSON (it refuses to start without it)",
+            app.name
+        )));
+    }
     Ok((files, inp.env))
 }
 
@@ -754,6 +892,7 @@ pub async fn app_configure(s: &Settings, id: &str, spec: &str, input: &[u8]) -> 
         .collect();
     let guard = LeaseGuard::acquire(&a.repo, &a.state, timeout(s)).await?;
     let res = async {
+        a.ensure_user().await?;
         upload(&a.repo, &snap).await?;
         let cur = ctx::current(&a.repo, &a.state).await?;
         let m = next_manifest(
@@ -768,7 +907,7 @@ pub async fn app_configure(s: &Settings, id: &str, spec: &str, input: &[u8]) -> 
         Ok::<_, CarryError>(head)
     }
     .await;
-    guard.release().await;
+    guard.finish(&a).await;
     let head = res?;
     Ok(json!({"user": id, "app": app.name, "account": acct_name, "version": head.seq}))
 }
@@ -798,6 +937,8 @@ fn timeout(s: &Settings) -> Duration {
 /// (scratch). Removed on drop, on every return path.
 pub struct ExecDir {
     root: PathBuf,
+    /// Held for the whole run; a dir whose lock can be taken has no live owner.
+    _owner: nix::fcntl::Flock<std::fs::File>,
 }
 
 /// CARRY_EXEC_DIR, else /dev/shm (memory-backed on Linux), else the temp dir.
@@ -820,15 +961,69 @@ fn mkdir_private(p: &Path) -> std::io::Result<()> {
         .create(p)
 }
 
+const EXEC_PREFIX: &str = "carry-exec-";
+const OWNER_LOCK: &str = ".owner";
+/// A dir with no lock file yet is either being created right now or was left by a carry
+/// killed between mkdir and lock; only the second is ever this old.
+const UNLOCKED_GRACE: Duration = Duration::from_secs(60);
+
+/// Wipe exec dirs left by a carry that died (SIGKILL, OOM, power loss) before it could wipe
+/// them. Each run holds an exclusive flock on <dir>/.owner for its whole life; the kernel
+/// drops it when the process dies, so a dir whose lock can be taken has no live owner. A
+/// stale dir is wiped, never written back. (The pid in the name is for people reading it;
+/// a pid check would be wrong across pid namespaces and when every run is pid 1.)
+pub fn sweep_stale(base: &Path) -> usize {
+    use nix::fcntl::{Flock, FlockArg};
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return 0;
+    };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with(EXEC_PREFIX) || !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        // Taking the lock succeeds only if its owner is gone; it is held while wiping.
+        let lock = match std::fs::File::open(e.path().join(OWNER_LOCK)) {
+            Ok(f) => match Flock::lock(f, FlockArg::LockExclusiveNonblock) {
+                Ok(l) => Some(l),
+                Err(_) => continue, // a live run
+            },
+            Err(_) => {
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > UNLOCKED_GRACE);
+                if !old {
+                    continue; // being created right now
+                }
+                None
+            }
+        };
+        if std::fs::remove_dir_all(e.path()).is_ok() {
+            eprintln!("carry: wiped stale exec dir {name} (its carry is gone; not written back)");
+            n += 1;
+        }
+        drop(lock);
+    }
+    n
+}
+
 impl ExecDir {
     pub fn new() -> Result<ExecDir> {
-        use std::os::unix::fs::DirBuilderExt;
-        let base = exec_base();
+        Self::new_in(exec_base())
+    }
+    fn new_in(base: PathBuf) -> Result<ExecDir> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         mkdir_private(&base).map_err(|e| {
             CarryError::Internal(anyhow::anyhow!("exec dir {}: {e}", base.display()))
         })?;
+        sweep_stale(&base);
         let root = base.join(format!(
-            "carry-exec-{}",
+            "{EXEC_PREFIX}{}-{}",
+            std::process::id(),
             hex::encode(rand::random::<[u8; 12]>())
         ));
         std::fs::DirBuilder::new()
@@ -837,7 +1032,26 @@ impl ExecDir {
             .map_err(|e| {
                 CarryError::Internal(anyhow::anyhow!("exec dir {}: {e}", root.display()))
             })?;
-        let d = ExecDir { root };
+        let owner = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join(OWNER_LOCK))
+            .and_then(|f| {
+                nix::fcntl::Flock::lock(f, nix::fcntl::FlockArg::LockExclusiveNonblock)
+                    .map_err(|(_, e)| std::io::Error::from(e))
+            });
+        let owner = match owner {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&root);
+                return Err(CarryError::Internal(anyhow::anyhow!("exec dir lock: {e}")));
+            }
+        };
+        let d = ExecDir {
+            root,
+            _owner: owner,
+        };
         for sub in ["cfg", "home", "tmp"] {
             mkdir_private(&d.root.join(sub))
                 .map_err(|e| CarryError::Internal(anyhow::anyhow!("exec dir: {e}")))?;
@@ -1034,27 +1248,25 @@ async fn restore_into(a: &Account) -> Result<(Head, String, Manifest, ExecDir)> 
 /// Restore an account into a fresh dir, run `args` with its tool, write back what changed,
 /// wipe. Rotating apps hold the account lease for the whole run; others take it only to
 /// write back (three-way merge on top of whatever landed meanwhile).
-pub async fn run_sandbox(
+pub(crate) async fn run_sandbox(
     s: &Settings,
     a: &Account,
     args: &[String],
     capture: bool,
     write_back: bool,
+    held: Option<&LeaseGuard>,
 ) -> Result<SandboxOut> {
     // Check first: acquiring a lease creates the lease object, which would make an
     // unconfigured account look like it exists.
     if a.repo.read_head(&a.state).await?.is_none() {
         return Err(a.not_configured());
     }
-    let guard = if a.app.rotates {
-        Some(LeaseGuard::acquire(&a.repo, &a.state, timeout(s)).await?)
-    } else {
-        None
-    };
-    let res = run_locked(s, a, args, capture, write_back, guard.as_ref()).await;
-    if let Some(g) = guard {
-        g.release().await;
+    if held.is_some() || !a.app.rotates {
+        return run_locked(s, a, args, capture, write_back, held).await;
     }
+    let g = LeaseGuard::acquire(&a.repo, &a.state, timeout(s)).await?;
+    let res = run_locked(s, a, args, capture, write_back, Some(&g)).await;
+    g.finish(a).await;
     res
 }
 
@@ -1073,7 +1285,14 @@ async fn run_locked(
     drop(dir); // wipe before anything else can fail
     let snap = snap?;
     let ours = entries_of(&snap);
-    if !write_back || ours == base.entries {
+    let refused = a.app.no_write_back_exit_codes.contains(&exit_code);
+    if refused && write_back && ours != base.entries {
+        eprintln!(
+            "carry: {} exited {exit_code} (its own store failed); its config is not written back",
+            a.app.tool
+        );
+    }
+    if !write_back || refused || ours == base.entries {
         return Ok(SandboxOut {
             exit_code,
             stdout,
@@ -1083,6 +1302,7 @@ async fn run_locked(
     }
     let new_head = match guard {
         Some(g) => {
+            a.ensure_user().await?;
             upload(&a.repo, &snap).await?;
             let m = next_manifest(
                 Some((&head, &base)),
@@ -1096,12 +1316,15 @@ async fn run_locked(
             h
         }
         None => {
+            a.ensure_user().await?;
             let g = LeaseGuard::acquire(&a.repo, &a.state, timeout(s)).await?;
             let r = async {
-                upload(&a.repo, &snap).await?;
+                a.ensure_user().await?;
+                // the account may have been removed (app rm) while the tool ran
                 let (h2, etag2, theirs) = ctx::current(&a.repo, &a.state)
                     .await?
                     .ok_or_else(|| a.not_configured())?;
+                upload(&a.repo, &snap).await?;
                 let merged = if etag2 == etag {
                     ours
                 } else {
@@ -1119,7 +1342,7 @@ async fn run_locked(
                 Ok::<_, CarryError>(h)
             }
             .await;
-            g.release().await;
+            g.finish(a).await;
             r?
         }
     };
@@ -1138,35 +1361,49 @@ async fn spawn_wait(
     capture: bool,
 ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
     use std::process::Stdio;
-    let mut cmd = tokio::process::Command::new(tool);
-    cmd.args(args).env_clear().envs(env).kill_on_drop(true);
-    if capture {
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-    }
-    let child = cmd.spawn().map_err(|e| match e.kind() {
+    // A child that sets PR_SET_PDEATHSIG (xbrowser does) is signalled when the THREAD that
+    // forked it exits, not the process. So the child is spawned and waited on from one
+    // dedicated thread that lives for the whole run: never a blocking-pool thread, which
+    // exits when idle and would kill a long, idle login.
+    let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<std::io::Result<u32>>();
+    let (done_tx, done_rx) =
+        tokio::sync::oneshot::channel::<std::io::Result<std::process::Output>>();
+    let (t, a, e) = (tool.to_string(), args.to_vec(), env.clone());
+    std::thread::Builder::new()
+        .name("carry-child".into())
+        .spawn(move || {
+            let mut cmd = std::process::Command::new(&t);
+            cmd.args(&a).env_clear().envs(&e);
+            if capture {
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+            }
+            match cmd.spawn() {
+                Err(err) => {
+                    let _ = pid_tx.send(Err(err));
+                }
+                Ok(child) => {
+                    let _ = pid_tx.send(Ok(child.id()));
+                    let _ = done_tx.send(child.wait_with_output());
+                }
+            }
+        })
+        .map_err(|e| CarryError::Internal(anyhow::anyhow!("spawn thread: {e}")))?;
+    let lost = |_| CarryError::Internal(anyhow::anyhow!("child thread for {tool} vanished"));
+    let pid = pid_rx.await.map_err(lost)?.map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => CarryError::NotFound(format!("tool '{tool}' not on PATH")),
         _ => CarryError::Internal(anyhow::anyhow!("cannot start {tool}: {e}")),
     })?;
-    let pid = child.id().map(|p| nix::unistd::Pid::from_raw(p as i32));
-    let fwd = pid.map(|p| tokio::spawn(crate::run::forward_signals(p)));
-    let res = if capture {
-        child
-            .wait_with_output()
-            .await
-            .map(|o| (crate::run::exit_code(o.status), o.stdout, o.stderr))
-    } else {
-        let mut child = child;
-        child
-            .wait()
-            .await
-            .map(|st| (crate::run::exit_code(st), Vec::new(), Vec::new()))
-    };
-    if let Some(f) = fwd {
-        f.abort();
-    }
-    res.map_err(|e| CarryError::Internal(anyhow::anyhow!("wait for {tool}: {e}")))
+    let fwd = tokio::spawn(crate::run::forward_signals(nix::unistd::Pid::from_raw(
+        pid as i32,
+    )));
+    let out = done_rx.await;
+    fwd.abort();
+    let o = out
+        .map_err(lost)?
+        .map_err(|e| CarryError::Internal(anyhow::anyhow!("wait for {tool}: {e}")))?;
+    Ok((crate::run::exit_code(o.status), o.stdout, o.stderr))
 }
 
 // ---------- commands over the sandbox ----------
@@ -1181,7 +1418,7 @@ pub async fn exec(s: &Settings, id: &str, spec: &str, args: Vec<String>) -> Resu
     let (app, acct_name) = parse_app(spec)?;
     let uc = open_user(s, id).await?;
     let a = account(&uc, app, &acct_name);
-    let out = run_sandbox(s, &a, &args, s.json, true).await?;
+    let out = run_sandbox(s, &a, &args, s.json, true, None).await?;
     if !s.json {
         return Ok(ExecResult::Exit(out.exit_code));
     }
@@ -1232,7 +1469,7 @@ async fn status_of(s: &Settings, a: &Account) -> Result<Value> {
         ));
     };
     let args = catalog::render(h.args, &a.name);
-    match run_sandbox(s, a, &args, true, true).await {
+    match run_sandbox(s, a, &args, true, true, None).await {
         Ok(o) => Ok(with(classify(&h, o.exit_code, &o.stdout, &o.stderr), None)),
         Err(CarryError::NotFound(m)) if m.contains("not configured") => {
             Ok(with("needs_login", None))
@@ -1262,14 +1499,39 @@ pub async fn app_rm(s: &Settings, id: &str, spec: &str, force: bool) -> Result<V
     let (app, acct_name) = parse_app(spec)?;
     let uc = open_user(s, id).await?;
     let a = account(&uc, app, &acct_name);
-    if a.repo.read_head(&a.state).await?.is_none() && a.repo.store.list("").await?.is_empty() {
+    let configured = a.repo.read_head(&a.state).await?.is_some();
+    if !configured && a.repo.store.list("").await?.is_empty() {
         return Err(a.not_configured());
     }
-    let revoke = match app.revoke {
+    // Hold the account lease through revoke and delete, so no write-back lands in between.
+    let g = LeaseGuard::acquire(&a.repo, &a.state, timeout(s)).await?;
+    let revoke = match revoke_locked(s, &a, configured, force, &g).await {
+        Ok(r) => r,
+        Err(e) => {
+            g.release().await;
+            return Err(e);
+        }
+    };
+    let lease = format!("refs/{}/lease", a.state);
+    let deleted = purge(&a.repo.store, None, vec![(g, lease)]).await?;
+    Ok(
+        json!({"user": id, "app": app.name, "account": acct_name, "revoke": revoke, "deleted": deleted}),
+    )
+}
+
+async fn revoke_locked(
+    s: &Settings,
+    a: &Account,
+    configured: bool,
+    force: bool,
+    g: &LeaseGuard,
+) -> Result<String> {
+    let revoke = match a.app.revoke {
         None => "unsupported".to_string(),
+        Some(_) if !configured => "skipped".to_string(),
         Some(args) => {
-            let args = catalog::render(args, &acct_name);
-            match run_sandbox(s, &a, &args, true, false).await {
+            let args = catalog::render(args, &a.name);
+            match run_sandbox(s, a, &args, true, false, Some(g)).await {
                 Ok(o) if o.exit_code == 0 => "revoked".to_string(),
                 Ok(o) if !force => {
                     return Err(CarryError::Refused(format!(
@@ -1286,10 +1548,7 @@ pub async fn app_rm(s: &Settings, id: &str, spec: &str, force: bool) -> Result<V
             }
         }
     };
-    let deleted = purge(&a.repo.store, None).await?;
-    Ok(
-        json!({"user": id, "app": app.name, "account": acct_name, "revoke": revoke, "deleted": deleted}),
-    )
+    Ok(revoke)
 }
 
 #[cfg(test)]
@@ -1343,6 +1602,12 @@ mod tests {
         assert!(e.is_empty());
         let hosts = String::from_utf8(f["gh/hosts.yml"].clone()).unwrap();
         assert!(hosts.contains("oauth_token: fake-token-123") && hosts.starts_with("github.com:"));
+        // gh's post-migration layout: a user name, so gh never calls the API to migrate
+        assert!(hosts.contains("    user: carry\n") && hosts.contains("        carry:\n"));
+        assert_eq!(f["gh/config.yml"], b"version: \"1\"");
+        let (f, _) = parse_configure(gh, br#"{"token":"t1","login":"octo-cat"}"#).unwrap();
+        assert!(String::from_utf8_lossy(&f["gh/hosts.yml"]).contains("user: octo-cat"));
+        assert!(parse_configure(gh, br#"{"token":"t1","login":"a: b"}"#).is_err());
         let (f, _) = parse_configure(gh, br#"{"token":"t1","host":"ghe.example"}"#).unwrap();
         assert!(String::from_utf8_lossy(&f["gh/hosts.yml"]).starts_with("ghe.example:"));
         // a token with a newline could inject YAML
@@ -1454,6 +1719,120 @@ mod tests {
 
     /// Two users' keys are independent, and a key record copied to another user's
     /// prefix does not open there (the wrap is bound to the user id).
+    /// Escrow: the repo key is wrapped by the primary and an escrow master key. A user
+    /// created with the primary still opens with the escrow key alone (through the repo
+    /// key), and the escrow seal is bound to the user id.
+    #[tokio::test]
+    async fn escrow_master_key_opens_users() {
+        let store = Store::from_object_store(Arc::new(InMemory::new()), "e");
+        let (primary, escrow) = (MasterKey::generate(), MasterKey::generate());
+        let rk = DataKey::generate();
+        let cfg = RepoConfig {
+            format: FORMAT_VERSION,
+            encrypted: true,
+            cipher: "x".into(),
+            wrapped_keys: vec![rk.wrap(&primary), rk.wrap(&escrow)],
+        };
+        let open_main = |mk: &MasterKey| {
+            let k = DataKey::unwrap_any(&cfg.wrapped_keys, mk).unwrap();
+            Repo::with_cipher(store.clone(), cfg.clone(), Cipher::Encrypted(k))
+        };
+        let main_p = open_main(&primary);
+        let raw = serde_json::to_vec(&key_record(
+            &main_p,
+            &primary,
+            "alice",
+            &DataKey::generate(),
+        ))
+        .unwrap();
+        let alice = unwrap_user(&main_p, &primary, "alice", &raw).await.unwrap();
+        let mut m = ctx::empty_manifest(ctx::make_op("t", vec![]));
+        m.seq = 1;
+        m.entries.insert("/gh/hosts.yml".into(), file("secret"));
+        alice.commit("gh.default", None, &m).await.unwrap();
+        // the primary key is lost: the escrow key alone opens alice's data
+        let main_e = open_main(&escrow);
+        let alice_e = unwrap_user(&main_e, &escrow, "alice", &raw).await.unwrap();
+        let (h, _) = alice_e.read_head("gh.default").await.unwrap().unwrap();
+        let got = alice_e
+            .load_manifest("gh.default", &h.manifest)
+            .await
+            .unwrap();
+        assert!(got.entries.contains_key("/gh/hosts.yml"));
+        // the escrow seal is bound to alice: moved to bob it does not open
+        let mut moved: UserKeyRecord = serde_json::from_slice(&raw).unwrap();
+        moved.user = "bob".into();
+        assert!(matches!(
+            unwrap_user(
+                &main_e,
+                &escrow,
+                "bob",
+                &serde_json::to_vec(&moved).unwrap()
+            )
+            .await,
+            Err(CarryError::BadKey(_))
+        ));
+        // a record without an escrow seal is not opened by the escrow key
+        let mut old: UserKeyRecord = serde_json::from_slice(&raw).unwrap();
+        old.escrow = None;
+        assert!(matches!(
+            unwrap_user(
+                &main_e,
+                &escrow,
+                "alice",
+                &serde_json::to_vec(&old).unwrap()
+            )
+            .await,
+            Err(CarryError::BadKey(_))
+        ));
+        // a master key that is neither primary nor escrow cannot open the repo at all
+        assert!(DataKey::unwrap_any(&cfg.wrapped_keys, &MasterKey::generate()).is_err());
+    }
+
+    /// Stale exec dirs: a dir whose owner lock is free is wiped; a locked one, a fresh
+    /// one without a lock yet, and anything not named like an exec dir are kept.
+    #[test]
+    fn sweep_wipes_only_dirs_without_a_live_owner() {
+        use nix::fcntl::{Flock, FlockArg};
+        let base = tempfile_dir();
+        let (live, dead) = (
+            base.join(format!("{EXEC_PREFIX}1-aa")),
+            base.join(format!("{EXEC_PREFIX}1-bb")),
+        );
+        let (fresh, other) = (
+            base.join(format!("{EXEC_PREFIX}1-cc")),
+            base.join("not-carry"),
+        );
+        for d in [&live, &dead, &fresh, &other] {
+            std::fs::create_dir_all(d.join("cfg")).unwrap();
+            std::fs::write(d.join("cfg/token"), "fake-token").unwrap();
+        }
+        std::fs::write(live.join(OWNER_LOCK), "").unwrap();
+        std::fs::write(dead.join(OWNER_LOCK), "").unwrap();
+        let _held = Flock::lock(
+            std::fs::File::open(live.join(OWNER_LOCK)).unwrap(),
+            FlockArg::LockExclusiveNonblock,
+        )
+        .unwrap();
+        assert_eq!(sweep_stale(&base), 1);
+        assert!(live.exists() && fresh.exists() && other.exists() && !dead.exists());
+        // a real ExecDir is locked while it lives, and gone after
+        let d = ExecDir::new_in(base.clone()).unwrap();
+        assert_eq!(sweep_stale(&base), 0);
+        assert!(d.path().exists());
+        drop(d);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn tempfile_dir() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "carry-sweep-test-{}",
+            hex::encode(rand::random::<[u8; 6]>())
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[tokio::test]
     async fn user_keys_are_isolated_and_bound() {
         let store = Store::from_object_store(Arc::new(InMemory::new()), "p");
@@ -1473,6 +1852,7 @@ mod tests {
                 user: id.into(),
                 cipher: "x".into(),
                 wrapped_keys: vec![dk.wrap_bound(&mk, id)],
+                escrow: None,
                 created_at: chrono::Utc::now(),
             };
             let raw = serde_json::to_vec(&rec).unwrap();

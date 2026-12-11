@@ -53,11 +53,11 @@ A state path is `<state>:<absolute path>`, e.g. `web-1:/etc/app.yaml`.
 | `tool keygen` | `{"public_key": str, "private_key_file": str}` (writes key file, never prints private key) |
 | `user create <id>` | `{"user": str, "created": bool}` (idempotent) |
 | `user ls` | `{"users": [str]}` |
-| `user rm <id>` | `{"user": str, "deleted": int}` (every object under the user's prefix, history included) |
+| `user rm <id>` | `{"user": str, "deleted": int}` (every object under the user's prefix, history and every object version included; holds each account's lease while deleting) |
 | `app ls <id>` | `{"user": str, "apps": [{"app": str, "account": str, "version": int}], "catalog": [{"app": str, "tool": str, "browser_login": bool, "revoke": bool, "rotates": bool}]}` |
-| `app configure <id> <app>[@account] --stdin` | `{"user": str, "app": str, "account": str, "version": int}`; stdin is a token or JSON, never echoed; without `--stdin` or with empty stdin: `usage` |
+| `app configure <id> <app>[@account] --stdin` | `{"user": str, "app": str, "account": str, "version": int}`; stdin is a token or JSON (`{"token", "host"?, "login"?}` for gh; `{"files": {...}, "env": {...}}` for any app), never echoed; without `--stdin`, with empty stdin, or without an env var the app requires (apl: `APL_MASTER_KEY`): `usage` |
 | `app status <id> [<app>[@account]]` | `{"user": str, "apps": [{"app": str, "account": str, "status": "ready"|"needs_login"|"expired"|"unknown", "reason"?: str}]}` |
-| `app rm <id> <app>[@account] [--force]` | `{"user": str, "app": str, "account": str, "revoke": "revoked"|"unsupported"|"failed", "deleted": int}`; a failed revoke without `--force` is `refused` and deletes nothing |
-| `exec <id> <app>[@account] -- <args...>` | without `--json`: the tool's own stdio, exit code = the tool's (like `run`); with `--json` (before `--`; after `--` it is the tool's): `{"user": str, "app": str, "account": str, "exit_code": int, "stdout": str, "stderr": str, "written_back": bool, "version": int|null}`, exit 0 |
+| `app rm <id> <app>[@account] [--force]` | `{"user": str, "app": str, "account": str, "revoke": "revoked"|"unsupported"|"skipped"|"failed", "deleted": int}`; a failed revoke without `--force` is `refused` and deletes nothing; every object version is deleted |
+| `exec <id> <app>[@account] -- <args...>` | without `--json`: the tool's own stdio, exit code = the tool's (like `run`); with `--json` (before `--`; after `--` it is the tool's): `{"user": str, "app": str, "account": str, "exit_code": int, "stdout": str, "stderr": str, "written_back": bool, "version": int|null}`, exit 0. Not written back after an exit code the app's catalog entry lists (apl: 4). A user or account deleted during the run: `not_found`, nothing written |
 | `profile list` | `{"current": str|null, "profiles": [str]}` |
 | `profile use <name>` / `profile current` | `{"current": str}` |

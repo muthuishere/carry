@@ -198,6 +198,14 @@ impl Repo {
         }
     }
 
+    /// The repo data key, when encrypted.
+    pub fn data_key(&self) -> Option<&DataKey> {
+        match &self.cipher {
+            Cipher::Encrypted(k) => Some(k),
+            Cipher::None => None,
+        }
+    }
+
     /// The same keys, rooted at a sub-prefix of this repo's store.
     pub fn scoped(&self, sub: &str) -> Repo {
         Repo {

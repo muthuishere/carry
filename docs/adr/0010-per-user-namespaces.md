@@ -15,5 +15,8 @@ carry is becoming the interface for per-user CLI credentials: the caller names a
 
 ## Consequences
 - `user rm` / `app rm` meet "no object remains" without a GC, and the key goes with the data.
-- The repo's escrow keys do not cover user keys (open question in docs/per-user-apps.md).
+- Escrow: each user key is also sealed under the repo data key, which every repo master key
+  (escrow included) wraps, so losing the primary master key does not lose the users.
+- `user rm` / `app rm` hold the account leases while deleting and delete every object version,
+  so "no object remains" holds on versioned buckets and against a racing write-back.
 - This departs from the issue's wording, "one state per user (`u-<id>`)". The user still has exactly one state, `u-<id>`; its credentials live in per-account states inside the user's namespace.

@@ -23,8 +23,9 @@ use std::sync::{Arc, Mutex};
 
 const FAKE_GH: &str = r#"#!/bin/sh
 # fake gh: reads only its own config dir, like the real one with GH_CONFIG_DIR set
+here=$(dirname "$0")
 hosts="$GH_CONFIG_DIR/hosts.yml"
-tok=$(sed -n 's/^ *oauth_token: *//p' "$hosts" 2>/dev/null)
+tok=$(sed -n 's/^ *oauth_token: *//p' "$hosts" 2>/dev/null | head -n 1)
 # the real gh rewrites state.yml on many runs; carry must not treat that as a change
 date > "$GH_CONFIG_DIR/state.yml"
 case "$1" in
@@ -56,6 +57,12 @@ writehome)
 addfile)
   sleep 0.3; echo "$2" > "$GH_CONFIG_DIR/extra-$2"; exit 0;;
 lsfiles) ls "$GH_CONFIG_DIR"; exit 0;;
+slowrotate) sleep "$2"; exec "$0" rotate;;
+idle)
+  # like xbrowser: dies with the thread that spawned it (PR_SET_PDEATHSIG) where setpriv exists
+  echo $$ > "$here/../idle.pid"
+  if command -v setpriv >/dev/null 2>&1; then exec setpriv --pdeathsig KILL sleep "$2"; fi
+  exec sleep "$2";;
 fail) echo "failing on purpose" >&2; exit 7;;
 crash) kill -9 $$;;
 esac
@@ -78,6 +85,43 @@ refresh)
 show) cat "$f"; exit 0;;
 esac
 echo "fake az: unknown command $*" >&2; exit 64
+"#;
+
+/// Fake apl in its stateless mode: refuses to start without APL_STATELESS=1, an
+/// APL_MASTER_KEY and absolute XDG dirs; keeps a rotating refresh token in
+/// $XDG_DATA_HOME/apl/token. Exit codes as apl's: 0 ok, 1 usage, 2 auth, 3 network,
+/// 4 store (could not read the store or save a refreshed token).
+const FAKE_APL: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+if [ "$APL_STATELESS" != "1" ] || [ -z "$APL_MASTER_KEY" ]; then
+  echo '{"ok":false,"error":{"code":"usage","message":"stateless mode needs APL_STATELESS=1 and APL_MASTER_KEY"}}'; exit 1
+fi
+case "$XDG_CONFIG_HOME" in /*) ;; *) echo '{"ok":false,"error":{"code":"usage"}}'; exit 1;; esac
+case "$XDG_DATA_HOME" in /*) ;; *) echo '{"ok":false,"error":{"code":"usage"}}'; exit 1;; esac
+tok="$XDG_DATA_HOME/apl/token"
+refresh() {
+  curl -fsS -X POST --data "refresh_token=$(cat "$tok")" "$(cat "$here/../oauth_url")/token"
+}
+case "$1" in
+refresh)
+  d=$2; [ -z "$d" ] && d=0.3
+  sleep "$d"   # widen the race: without the lease two runs would present one token
+  new=$(refresh) || { echo '{"ok":false,"error":{"code":"auth"}}'; exit 2; }
+  printf '%s' "$new" > "$tok"; echo '{"ok":true}'; exit 0;;
+netfail)
+  # the token was refreshed and saved, then the API call failed on the network
+  new=$(refresh) || exit 2
+  printf '%s' "$new" > "$tok"; echo '{"ok":false,"error":{"code":"network"}}'; exit 3;;
+storefail)
+  # the token was refreshed but could not be saved: what is on disk is not trustworthy
+  new=$(refresh) || exit 2
+  printf 'partial-' > "$tok"; echo '{"ok":false,"error":{"code":"store"}}'; exit 4;;
+show) cat "$tok"; exit 0;;
+env)
+  echo "stateless=$APL_STATELESS"; echo "config=$XDG_CONFIG_HOME"; echo "data=$XDG_DATA_HOME"
+  [ -n "$APL_MASTER_KEY" ] && echo "master_key=set"; exit 0;;
+esac
+echo '{"ok":false,"error":{"code":"usage"}}'; exit 1
 "#;
 
 const FAKE_GCLOUD: &str = r#"#!/bin/sh
@@ -161,13 +205,27 @@ struct H {
 
 impl H {
     fn new(name: &str) -> Option<H> {
-        let s3 = s3()?;
+        Self::new_in(name, s3()?)
+    }
+    /// The same, on a versioned bucket (CARRY_TEST_VERSIONED_BUCKET, created with
+    /// versioning on); None when unset.
+    fn versioned(name: &str) -> Option<H> {
+        let mut s3 = s3()?;
+        let Ok(b) = std::env::var("CARRY_TEST_VERSIONED_BUCKET") else {
+            eprintln!("skipping: CARRY_TEST_VERSIONED_BUCKET not set");
+            return None;
+        };
+        s3.bucket = b;
+        Self::new_in(name, s3)
+    }
+    fn new_in(name: &str, s3: S3) -> Option<H> {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         write_exe(&bin.join("gh"), FAKE_GH);
         write_exe(&bin.join("az"), FAKE_AZ);
         write_exe(&bin.join("gcloud"), FAKE_GCLOUD);
+        write_exe(&bin.join("apl"), FAKE_APL);
         // CARRY_TEST_EXEC_BASE=/dev/shm puts the exec dirs on tmpfs (the Linux default).
         let exec = match std::env::var("CARRY_TEST_EXEC_BASE") {
             Ok(b) => PathBuf::from(b).join(format!(
@@ -205,6 +263,26 @@ impl H {
         extra: &[(&str, &str)],
         check_exec_dir: bool,
     ) -> Output {
+        let (mut c, home, root) = self.command(args, extra);
+        let o = match stdin {
+            None => c.stdin(Stdio::null()).output().unwrap(),
+            Some(b) => {
+                let mut ch = c
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                ch.stdin.take().unwrap().write_all(b).unwrap();
+                ch.wait_with_output().unwrap()
+            }
+        };
+        self.after(&home, &root, check_exec_dir);
+        o
+    }
+
+    /// The carry command with the clean env, plus its fresh HOME and CARRY_ROOT.
+    fn command(&self, args: &[&str], extra: &[(&str, &str)]) -> (Command, PathBuf, PathBuf) {
         let i = self.n.fetch_add(1, Ordering::SeqCst);
         let home = self.path(&format!("home-{i}"));
         let root = self.path(&format!("root-{i}"));
@@ -237,20 +315,12 @@ impl H {
         for (k, v) in extra {
             c.env(k, v);
         }
-        let o = match stdin {
-            None => c.stdin(Stdio::null()).output().unwrap(),
-            Some(b) => {
-                let mut ch = c
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                ch.stdin.take().unwrap().write_all(b).unwrap();
-                ch.wait_with_output().unwrap()
-            }
-        };
-        for d in [&home, &root] {
+        (c, home, root)
+    }
+
+    /// HOME and CARRY_ROOT must be empty after a run; the exec dir too, when asked.
+    fn after(&self, home: &Path, root: &Path, check_exec_dir: bool) {
+        for d in [home, root] {
             let left = files_under(d);
             assert!(
                 left.is_empty(),
@@ -267,7 +337,6 @@ impl H {
                 .collect();
             assert!(left.is_empty(), "exec dir not wiped: {left:?}");
         }
-        o
     }
     fn run(&self, args: &[&str], stdin: Option<&[u8]>, extra: &[(&str, &str)]) -> Output {
         self.run_with(args, stdin, extra, true)
@@ -346,6 +415,67 @@ impl H {
         let p = OPath::from(format!("{}/{key}", self.prefix));
         block(async { c.delete(&p).await.unwrap() });
     }
+    /// Every object version and delete marker under <prefix>/<sub>: (key, "Version" |
+    /// "DeleteMarker"). Signed ListObjectVersions, since object_store has no such call.
+    fn versions(&self, sub: &str) -> Vec<(String, String)> {
+        let p = format!("{}/{}", self.prefix, sub.trim_start_matches('/'));
+        let mut out = Vec::new();
+        let xml = self.signed("GET", &format!("?versions=&prefix={}", urlenc(&p)));
+        for tag in ["Version", "DeleteMarker"] {
+            for item in xml.split(&format!("<{tag}>")).skip(1) {
+                let key = item
+                    .split("<Key>")
+                    .nth(1)
+                    .and_then(|r| r.split("</Key>").next());
+                out.push((key.unwrap_or("").to_string(), tag.to_string()));
+            }
+        }
+        out
+    }
+    /// Delete every version under the whole test prefix (cleanup on a versioned bucket).
+    fn wipe_versions(&self) {
+        let xml = self.signed(
+            "GET",
+            &format!("?versions=&prefix={}", urlenc(&format!("{}/", self.prefix))),
+        );
+        for tag in ["Version", "DeleteMarker"] {
+            for item in xml.split(&format!("<{tag}>")).skip(1) {
+                let f = |t: &str| {
+                    item.split(&format!("<{t}>"))
+                        .nth(1)
+                        .and_then(|r| r.split(&format!("</{t}>")).next())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let key: String = f("Key")
+                    .split('/')
+                    .map(urlenc)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                self.signed(
+                    "DELETE",
+                    &format!("/{key}?versionId={}", urlenc(&f("VersionId"))),
+                );
+            }
+        }
+    }
+    fn signed(&self, method: &str, path_query: &str) -> String {
+        use object_store::aws::{AwsAuthorizer, AwsCredential};
+        let url = format!("{}/{}{path_query}", self.s3.endpoint, self.s3.bucket);
+        let cred = AwsCredential {
+            key_id: self.s3.ak.clone(),
+            secret_key: self.s3.sk.clone(),
+            token: None,
+        };
+        block(async {
+            let http = reqwest::Client::new();
+            let mut req = http.request(method.parse().unwrap(), &url).build().unwrap();
+            AwsAuthorizer::new(&cred, "s3", "us-east-1").authorize(&mut req, None);
+            let r = http.execute(req).await.unwrap();
+            assert!(r.status().is_success(), "{method} {url}: {}", r.status());
+            r.text().await.unwrap()
+        })
+    }
     /// No local file anywhere under the test dir (fake bins excluded) holds the needle.
     fn assert_no_local_copy(&self, needle: &str) {
         for f in files_under(self.dir.path()) {
@@ -389,6 +519,17 @@ impl Drop for H {
             self.raw_delete(&k);
         }
     }
+}
+
+fn urlenc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -1242,4 +1383,325 @@ fn t12_concurrent_non_rotating_execs_merge_disjoint_changes() {
         );
     }
     assert_eq!(h.version("alice", "gh", "default"), Some(1 + N as u64));
+}
+
+// ---------- 13 ----------
+
+/// apl in its stateless mode: APL_STATELESS=1, absolute XDG dirs in the exec dir and
+/// APL_MASTER_KEY reach it; configure refuses without the key; two overlapping execs on
+/// one rotating account both refresh (the lease spans restore to write-back); exit 3
+/// (network) is written back, exit 4 (store) is not.
+#[test]
+fn t13_apl_stateless_overlapping_execs_and_exit_codes() {
+    let Some(h) = H::new("t13") else { return };
+    let (url, prov) = start_provider("fake-rt-0");
+    std::fs::write(h.path("oauth_url"), &url).unwrap();
+    h.ok(&["user", "create", "alice"], None);
+    assert_eq!(
+        h.err(
+            &["app", "configure", "alice", "apl", "--stdin"],
+            Some(br#"{"files": {"xdg/data/apl/token": "fake-rt-0"}}"#),
+            &[]
+        ),
+        (2, "usage".into())
+    );
+    assert_eq!(h.raw_keys("users/alice/apps"), Vec::<String>::new());
+    h.configure(
+        "alice",
+        "apl",
+        r#"{"env": {"APL_MASTER_KEY": "fake-apl-master-key"}, "files": {"xdg/data/apl/token": "fake-rt-0"}}"#,
+    );
+    let r = h.exec_json("alice", "apl", &["env"]);
+    let out = r["stdout"].as_str().unwrap();
+    assert_eq!(line(out, "stateless"), "1");
+    assert_eq!(line(out, "master_key"), "set");
+    for k in ["config", "data"] {
+        let p = line(out, k);
+        assert!(
+            p.starts_with(h.exec_dir().to_str().unwrap()),
+            "{k}={p} is not under the exec dir"
+        );
+    }
+    assert_eq!(r["written_back"], false);
+    // two overlapping execs on one rotating account
+    let outs: Vec<Output> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..2)
+            .map(|_| {
+                sc.spawn(|| {
+                    h.run_with(
+                        &["--json", "exec", "alice", "apl", "--", "refresh", "0.8"],
+                        None,
+                        &[],
+                        false,
+                    )
+                })
+            })
+            .collect();
+        hs.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    for o in &outs {
+        let v = envelope(o);
+        assert_eq!(v["result"]["exit_code"], 0, "a run used a stale token: {v}");
+        assert_eq!(v["result"]["written_back"], true, "{v}");
+    }
+    let counts = || {
+        let g = prov.lock().unwrap();
+        (g.rotations, g.stale)
+    };
+    assert_eq!(counts(), (2, 0), "provider saw a reused refresh token");
+    assert_eq!(h.version("alice", "apl", "default"), Some(3));
+    // exit 3 (network): the refreshed token was saved; written back
+    let r = h.exec_json("alice", "apl", &["netfail"]);
+    assert_eq!(r["exit_code"], 3);
+    assert_eq!(r["written_back"], true);
+    assert_eq!(h.version("alice", "apl", "default"), Some(4));
+    let r = h.exec_json("alice", "apl", &["refresh", "0"]);
+    assert_eq!(
+        r["exit_code"], 0,
+        "the token saved by the exit-3 run is not the live one"
+    );
+    assert_eq!(h.version("alice", "apl", "default"), Some(5));
+    // exit 4 (store): the refreshed token could not be saved; nothing written back
+    let r = h.exec_json("alice", "apl", &["storefail"]);
+    assert_eq!(r["exit_code"], 4);
+    assert_eq!(r["written_back"], false);
+    assert_eq!(r["version"], Value::Null);
+    assert_eq!(h.version("alice", "apl", "default"), Some(5));
+    let r = h.exec_json("alice", "apl", &["show"]);
+    // the bucket keeps the last good token; the provider rotated past it in the failed
+    // run (apl's own save failed), which is the documented token-loss case
+    assert_eq!(r["stdout"].as_str().unwrap(), "fake-rt-4");
+    assert_eq!(counts(), (5, 0));
+    h.assert_no_local_copy("fake-apl-master-key");
+}
+
+// ---------- 14 ----------
+
+/// rm racing a write-back. rm takes each account's lease before deleting. A non-rotating
+/// exec writes back under the lease only after its tool ends; if the user or account was
+/// deleted meanwhile it writes nothing. A rotating exec holds the lease from restore, so rm
+/// waits for it. Either way nothing is left in the bucket afterwards.
+#[test]
+fn t14_rm_racing_a_write_back_leaves_nothing() {
+    let Some(h) = H::new("t14") else { return };
+    let (url, _prov) = start_provider("fake-rt-0");
+    std::fs::write(h.path("oauth_url"), &url).unwrap();
+    let h = &h;
+    let race = |user: &str, app: &str, tool: &[&str], rm: &[&str]| -> (Value, Value) {
+        let mut ex = vec!["--json", "exec", user, app, "--"];
+        ex.extend_from_slice(tool);
+        let mut r = vec!["--json"];
+        r.extend_from_slice(rm);
+        std::thread::scope(|sc| {
+            let t = sc.spawn(|| envelope(&h.run_with(&ex, None, &[], false)));
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let rm_out = envelope(&h.run_with(&r, None, &[], false));
+            (t.join().unwrap(), rm_out)
+        })
+    };
+    let none = Vec::<String>::new();
+    // user rm vs a non-rotating exec: the late write-back finds the user gone
+    h.ok(&["user", "create", "alice"], None);
+    h.configure("alice", "gh", "fake-gh-token-t14a");
+    let (ex, rm) = race(
+        "alice",
+        "gh",
+        &["slowrotate", "2"],
+        &["user", "rm", "alice"],
+    );
+    assert_eq!(rm["ok"], true, "{rm}");
+    assert_eq!(ex["ok"], false, "{ex}");
+    assert_eq!(ex["error"]["code"], "not_found", "{ex}");
+    assert_eq!(h.raw_keys("users/alice"), none);
+    // user rm vs a rotating exec: rm waits for the exec's lease, then deletes everything
+    h.ok(&["user", "create", "bob"], None);
+    h.configure(
+        "bob",
+        "az",
+        r#"{"files": {"az/msal_token_cache.json": "fake-rt-0"}}"#,
+    );
+    let (ex, rm) = race("bob", "az", &["refresh", "2"], &["user", "rm", "bob"]);
+    assert_eq!(ex["result"]["written_back"], true, "{ex}");
+    assert_eq!(rm["ok"], true, "{rm}");
+    assert_eq!(h.raw_keys("users/bob"), none);
+    // app rm vs a non-rotating exec: the late write-back finds the account gone
+    h.ok(&["user", "create", "carol"], None);
+    h.configure("carol", "gh", "fake-gh-token-t14c");
+    h.configure("carol", "gh@keep", "fake-gh-token-t14k");
+    let (ex, rm) = race(
+        "carol",
+        "gh",
+        &["slowrotate", "2"],
+        &["app", "rm", "carol", "gh"],
+    );
+    assert_eq!(rm["ok"], true, "{rm}");
+    assert_eq!(ex["error"]["code"], "not_found", "{ex}");
+    assert_eq!(h.raw_keys("users/carol/apps/gh/default"), none);
+    assert!(!h.raw_keys("users/carol/apps/gh/keep").is_empty());
+    assert!(std::fs::read_dir(h.exec_dir()).unwrap().next().is_none());
+}
+
+// ---------- 15 ----------
+
+/// On a versioned bucket a plain delete only hides an object. user rm and app rm delete
+/// every version and delete marker under the prefix.
+#[test]
+fn t15_rm_on_a_versioned_bucket_deletes_every_version() {
+    let Some(h) = H::versioned("t15") else { return };
+    h.ok(&["user", "create", "alice"], None);
+    h.configure("alice", "gh", "fake-gh-token-t15");
+    h.exec_json("alice", "gh", &["rotate"]);
+    h.exec_json("alice", "gh", &["rotate"]);
+    h.configure(
+        "alice",
+        "gcloud",
+        r#"{"files": {"gcloud/credentials.db": "fake-gcloud-cred-t15"}}"#,
+    );
+    // prove the bucket keeps old versions: the HEAD was overwritten twice
+    let heads = h
+        .versions("users/alice/apps/gh/default/refs")
+        .into_iter()
+        .filter(|(k, t)| k.ends_with("/HEAD") && t == "Version")
+        .count();
+    assert!(
+        heads >= 3,
+        "bucket does not keep versions ({heads} HEAD versions)"
+    );
+    h.ok(&["app", "rm", "alice", "gcloud"], None);
+    assert_eq!(h.versions("users/alice/apps/gcloud/"), vec![]);
+    assert!(!h.versions("users/alice/apps/gh/").is_empty());
+    h.ok(&["user", "rm", "alice"], None);
+    assert_eq!(h.versions("users/alice/"), vec![]);
+    h.wipe_versions();
+    assert_eq!(h.versions(""), vec![]);
+}
+
+// ---------- 16 ----------
+
+fn wait_for_pid(f: &Path) -> i32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Some(p) = std::fs::read_to_string(f)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            return p;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Running and not a zombie.
+fn alive(pid: i32) -> bool {
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+        return !state.starts_with('Z');
+    }
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+        && !cfg!(target_os = "linux")
+}
+
+fn kill_and_reap(pid: i32) {
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while alive(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// carry SIGKILLed mid-exec cannot wipe its exec dir, which still holds the restored
+/// credential. The next carry finds the dir's owner lock free, wipes it at start, and
+/// never writes it back.
+#[test]
+fn t16_killed_carry_leaves_a_dir_the_next_run_wipes() {
+    let Some(h) = H::new("t16") else { return };
+    h.ok(&["user", "create", "alice"], None);
+    h.configure("alice", "gh", "fake-gh-token-t16");
+    let pidf = h.path("idle.pid");
+    let _ = std::fs::remove_file(&pidf);
+    let (mut c, home, root) = h.command(&["exec", "alice", "gh", "--", "idle", "30"], &[]);
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let tool = wait_for_pid(&pidf);
+    child.kill().unwrap(); // SIGKILL: no destructor runs
+    child.wait().unwrap();
+    kill_and_reap(tool); // the orphaned tool, where nothing killed it with carry
+    h.after(&home, &root, false);
+    let left: Vec<PathBuf> = std::fs::read_dir(h.exec_dir())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(contains(
+        &std::fs::read(left[0].join("cfg/gh/hosts.yml")).unwrap(),
+        b"fake-gh-token-t16"
+    ));
+    // the next run wipes it (run() asserts the exec dir is empty afterwards)
+    let o = h.run(
+        &["--json", "exec", "alice", "gh", "--", "whoami"],
+        None,
+        &[],
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("wiped stale exec dir"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(envelope(&o)["result"]["written_back"], false);
+    assert_eq!(h.version("alice", "gh", "default"), Some(1));
+}
+
+// ---------- 17 ----------
+
+/// A tool that dies with the thread that spawned it (PR_SET_PDEATHSIG, as xbrowser sets):
+/// carry spawns and waits from one thread that lives for the whole run, so a long idle run
+/// survives (past tokio's 10 s blocking-pool keep-alive), and killing carry ends the tool.
+/// Linux only (setpriv sets the death signal for the fake tool).
+#[test]
+fn t17_pdeathsig_tool_survives_idle_run_and_dies_with_carry() {
+    let Some(h) = H::new("t17") else { return };
+    if !cfg!(target_os = "linux") || Command::new("setpriv").arg("--version").output().is_err() {
+        eprintln!("skipping: needs Linux and setpriv");
+        return;
+    }
+    h.ok(&["user", "create", "alice"], None);
+    h.configure("alice", "gh", "fake-gh-token-t17");
+    let t = std::time::Instant::now();
+    let r = h.exec_json("alice", "gh", &["idle", "12"]);
+    assert_eq!(r["exit_code"], 0, "the idle tool was killed: {r}");
+    assert!(t.elapsed() >= std::time::Duration::from_secs(12));
+    let pidf = h.path("idle.pid");
+    let _ = std::fs::remove_file(&pidf);
+    let (mut c, home, root) = h.command(&["exec", "alice", "gh", "--", "idle", "60"], &[]);
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let tool = wait_for_pid(&pidf);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(alive(tool));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while alive(tool) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let survived = alive(tool);
+    kill_and_reap(tool);
+    assert!(!survived, "the tool outlived carry");
+    h.after(&home, &root, false);
 }

@@ -54,6 +54,11 @@ pub struct App {
     /// The provider rotates refresh tokens: a restored token is single-use, so the
     /// whole exec (restore .. write-back) holds the account lease.
     pub rotates: bool,
+    /// Exit codes after which the run's config must not be written back (the tool says its
+    /// own store failed, so what it left in the dir is not trustworthy).
+    pub no_write_back_exit_codes: &'static [i32],
+    /// Env the tool refuses to start without; `app configure` requires it in `env`.
+    pub required_env: &'static [&'static str],
     pub configure: Configure,
 }
 
@@ -77,6 +82,9 @@ pub const APPS: &[App] = &[
             "github.com",
             "--git-protocol",
             "https",
+            // else the token goes to the system credential store (the macOS login
+            // keychain), outside GH_CONFIG_DIR, and carry would never see it
+            "--insecure-storage",
         ]),
         health: Some(Health {
             args: &["auth", "status"],
@@ -85,6 +93,8 @@ pub const APPS: &[App] = &[
         // A PAT cannot be revoked by the CLI; `gh auth logout` only forgets it locally.
         revoke: None,
         rotates: false,
+        no_write_back_exit_codes: &[],
+        required_env: &[],
         configure: Configure::GhToken,
     },
     App {
@@ -110,6 +120,8 @@ pub const APPS: &[App] = &[
         // Deleting a static access key needs iam:DeleteAccessKey on it; out of scope.
         revoke: None,
         rotates: false,
+        no_write_back_exit_codes: &[],
+        required_env: &[],
         configure: Configure::AwsKeys,
     },
     App {
@@ -120,14 +132,23 @@ pub const APPS: &[App] = &[
             ("AZURE_CORE_COLLECT_TELEMETRY", "no"),
             ("AZURE_CORE_NO_COLOR", "1"),
             ("AZURE_CORE_ONLY_SHOW_ERRORS", "1"),
+            // keep the MSAL cache a file in AZURE_CONFIG_DIR (az's default off Windows);
+            // encrypted, it would live in the Keychain / libsecret, outside the carried dir
+            ("AZURE_CORE_ENCRYPT_TOKEN_CACHE", "false"),
         ],
         secret_env: &[],
         ignore: &[
             "az/commands",
             "az/telemetry",
             "az/logs",
+            // seen written by az 2.87.0 on runs that change no credential
             "az/versionCheck.json",
-            "az/command_index.json",
+            "az/commandIndex.json",
+            "az/helpIndex.json",
+            "az/extensionIndex.json",
+            "az/extensionHelpIndex.json",
+            "az/az.sess",
+            "az/az.json",
         ],
         login: Some(&["login", "--use-device-code"]),
         health: Some(Health {
@@ -137,6 +158,8 @@ pub const APPS: &[App] = &[
         revoke: None,
         // Entra ID issues a new refresh token on every refresh.
         rotates: true,
+        no_write_back_exit_codes: &[],
+        required_env: &[],
         configure: Configure::Files,
     },
     App {
@@ -154,6 +177,7 @@ pub const APPS: &[App] = &[
             "gcloud/.last_update_check.json",
             "gcloud/.last_opt_in_prompt.yaml",
             "gcloud/gce",
+            "gcloud/config_sentinel",
         ],
         login: Some(&["auth", "login", "--no-launch-browser"]),
         health: Some(Health {
@@ -162,6 +186,8 @@ pub const APPS: &[App] = &[
         }),
         revoke: Some(&["auth", "revoke", "--all"]),
         rotates: false,
+        no_write_back_exit_codes: &[],
+        required_env: &[],
         configure: Configure::Files,
     },
     App {
@@ -179,6 +205,8 @@ pub const APPS: &[App] = &[
         revoke: None,
         // The OIDC auth provider writes rotated refresh tokens back into the kubeconfig.
         rotates: true,
+        no_write_back_exit_codes: &[],
+        required_env: &[],
         configure: Configure::RawFile("kube/config"),
     },
     App {
@@ -188,7 +216,8 @@ pub const APPS: &[App] = &[
             p("XDG_CONFIG_HOME", "xdg/config", true),
             p("XDG_DATA_HOME", "xdg/data", true),
         ],
-        fixed_env: &[],
+        // apl's stateless mode: no keyring, absolute XDG dirs, APL_MASTER_KEY the only key.
+        fixed_env: &[("APL_STATELESS", "1")],
         secret_env: &["APL_MASTER_KEY"],
         ignore: &[],
         login: Some(&["login", "{account}"]),
@@ -198,6 +227,10 @@ pub const APPS: &[App] = &[
         }),
         revoke: Some(&["logout", "{account}", "--yes"]),
         rotates: true,
+        // 0 ok, 1 usage, 2 auth, 3 network (written back if changed), 4 store: the store
+        // could not be read or a refreshed token could not be saved, so never written back.
+        no_write_back_exit_codes: &[4],
+        required_env: &["APL_MASTER_KEY"],
         configure: Configure::Files,
     },
 ];

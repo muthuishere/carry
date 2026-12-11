@@ -57,6 +57,12 @@ included" and "deleting the state destroys the key" by construction. One state p
   id, so a key record copied over another user's prefix does not open there (`bad_key`).
 - Manifests are sealed with the state name `<app>.<account>` as associated data, so a manifest
   cannot be swapped between accounts.
+- Escrow: the record also holds the user key sealed under the repo data key (associated data
+  binds the user id). The repo data key is wrapped by every master key in the repo `config`,
+  escrow keys included, so a caller holding only an escrow key still opens every user created
+  after this change. Sealing under the repo key, rather than wrapping once per escrow key, is
+  needed because `user create` sees only the caller's master key, not the escrow keys.
+  Records written before this change have no seal and open only with the original key.
 - Per-user commands refuse an unencrypted repo.
 - `user rm` deletes the key record first: if the purge stops halfway, what is left is
   ciphertext nobody can open, and re-running `user rm` finishes it.
@@ -78,13 +84,58 @@ Compiled into the binary (`src/catalog.rs`). For each app it records:
 |---|---|---|---|
 | gh | `GH_CONFIG_DIR` | no | none (a PAT cannot be revoked by the CLI) |
 | aws | `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE` | no | none |
-| az | `AZURE_CONFIG_DIR` | yes | none |
+| az | `AZURE_CONFIG_DIR` (token cache encryption pinned off) | yes | none |
 | gcloud | `CLOUDSDK_CONFIG` | no | `gcloud auth revoke --all` |
 | kubectl | `KUBECONFIG` | yes (OIDC) | none |
-| apl | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APL_MASTER_KEY` | yes | `apl logout <account> --yes` |
+| apl | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APL_STATELESS=1`, stored `APL_MASTER_KEY` | yes | `apl logout <account> --yes` |
 
-Only gh, az and gcloud were exercised, and only through fake CLIs. The other entries follow the
-tools' documentation and are unverified.
+Two per-app rules beyond paths:
+
+- **No write-back on some exit codes.** apl's stateless mode exits 0 ok, 1 usage, 2 auth,
+  3 network, 4 store (it could not read its store, or could not save a refreshed token). After
+  exit 4 what it left on disk is not trustworthy, so carry never writes that run back; after any
+  other exit it writes back if the dir changed (exit 3 included: the refreshed token was saved).
+- **Required env.** apl refuses to start without `APL_MASTER_KEY`, so `app configure` refuses
+  (`usage`) unless the `--stdin` JSON carries it in `env`.
+
+### Checked against the real CLIs
+
+`scripts/catalog-check.sh` runs each installed CLI offline with a scrubbed env and a scratch
+HOME, points it at a scratch dir through the catalog's env var, plants fake files there, and
+reports whether the tool read them and what it wrote where. Values are compared inside the
+script and never printed. Then the same fake configs went through `carry exec` three times
+each with a read-only command. Run on macOS (arm64), 2026-12-11:
+
+| CLI | version | reads the carried config | writes back on a read-only run |
+|---|---|---|---|
+| gh | 2.93.0 | yes (`hosts.yml`; no token found outside `GH_CONFIG_DIR`) | never |
+| aws | 2.34.63 | yes (both files) | never |
+| az | 2.87.0 | yes (`azureProfile.json`) | once: the first run creates az's own `config` |
+| gcloud | 571.0.0 | yes (it reports `CLOUDSDK_CONFIG` as its config dir) | never |
+| kubectl | v1.33.9 | yes (`KUBECONFIG`) | never |
+| apl | v0.7.0-22 (local build) | not checked: this build has no stateless mode | |
+
+What the check changed:
+
+- **gh hosts.yml layout.** A `hosts.yml` with only `oauth_token` (what configure wrote before)
+  makes gh 2.40+ run its multi-account migration on first use. That asks the GitHub API who owns
+  the token, and gh refuses every command when the call fails (offline, or a bad token).
+  Configure now writes the post-migration layout gh itself writes (`users:`, `user:`, plus
+  `config.yml` `version: "1"`), byte for byte, with the user name from `login` (default
+  `carry`). The fake gh did not catch this; only the real binary did.
+- **gh login.** `gh auth login` stores the token in the system credential store when there is
+  one (the macOS login keychain), outside `GH_CONFIG_DIR`. The catalog's login command adds
+  `--insecure-storage` so the token lands in `hosts.yml`, which carry encrypts.
+- **az token cache.** az keeps its MSAL cache as a plain file in `AZURE_CONFIG_DIR` except on
+  Windows, unless `core.encrypt_token_cache` is on, in which case it moves to the Keychain or
+  libsecret, outside the carried dir. The catalog pins `AZURE_CORE_ENCRYPT_TOKEN_CACHE=false`.
+- **Ignore lists.** az writes `commandIndex.json` (the catalog had `command_index.json`),
+  `az.sess`, `az.json`, `helpIndex.json`, `extensionIndex.json` and `extensionHelpIndex.json`
+  on runs that change no credential; gcloud writes `config_sentinel`. All are ignored now.
+- gh writes `.local/state/gh/device-id` under HOME, which is scratch: nothing to carry.
+- Not checked (needs a login): aws SSO and CLI caches go under `~/.aws/sso/cache` and
+  `~/.aws/cli/cache` (HOME, scratch), so an SSO session is re-derived each run; kubectl exec
+  plugins (EKS, GKE) cache tokens under `~/.kube` (HOME, scratch).
 
 The signed override state in the bucket is not implemented. The proposed form is
 `catalog/override.json`, signed with the tool publisher key and verified against
@@ -100,7 +151,11 @@ choose the binary that receives a user's credentials.
 3. Restore HEAD into a new 0700 directory (`CARRY_EXEC_DIR`, else `/dev/shm`, else the temp dir).
    It holds `cfg/` (written back) plus `home/` and `tmp/` (scratch). Symlinks are never
    restored. Files are restored with owner-only permissions.
-4. Run the tool with an allowlisted env (PATH, locale, TERM, TZ, proxy and CA settings). On top
+4. Run the tool, spawned and waited on from one dedicated thread that lives for the whole run.
+   A tool that sets `PR_SET_PDEATHSIG` (xbrowser does) is signalled when the *thread* that forked
+   it exits, so it must never be spawned from a pool thread that can retire mid-run (tokio's
+   blocking pool retires idle threads after 10 s). Killing carry still ends such a tool. The tool
+   gets an allowlisted env (PATH, locale, TERM, TZ, proxy and CA settings). On top
    of that go `HOME`/`TMPDIR` in the sandbox, the catalog's config vars, and the account's stored
    secret env. The caller's `CARRY_*`, the bucket's `AWS_*` and token vars such as `GH_TOKEN` never
    reach the tool. Signals are forwarded.
@@ -112,12 +167,27 @@ choose the binary that receives a user's credentials.
    - Rotating apps commit against the HEAD they restored (CAS); a lost race is `conflict`.
    - Other apps take the lease just for the write-back and three-way merge onto the current
      HEAD. A path both sides changed differently is `conflict`; there is no last-writer-wins.
-   - Blobs are uploaded only while the lease is held.
+   - Blobs are uploaded only while the lease is held, and only after checking under the lease
+     that the user key and the account HEAD still exist. A write-back racing `user rm` or
+     `app rm` therefore writes nothing and fails `not_found`.
+   - Not after an exit code the catalog lists (apl's 4).
 7. Prune (below), release the lease.
 
-If carry itself is SIGKILLed mid-run, the exec dir stays until tmpfs is cleared: the container
-exits, or the machine reboots. On macOS it stays in the temp dir. The lease expires after 15 s.
-A token the provider rotated in that window is lost, and the account then reports `needs_login`.
+### carry killed mid-run
+
+Each run holds an exclusive `flock` on `<dir>/.owner` for its whole life; the kernel drops it
+when the process dies, however it dies. Every command that opens an exec dir (exec, status, an rm that revokes) first sweeps the exec base:
+a `carry-exec-*` dir whose lock it can take has no live owner and is wiped, never written back.
+(A dir with no lock file yet is skipped for 60 s; it is being created.) A lock, unlike a pid
+check, is right across pid namespaces and when every run is pid 1. Limits: `flock` on a network
+filesystem is not reliable, so the exec base should be local (tmpfs); the sweep runs only when
+carry next runs on that machine (a container's `/dev/shm` goes with the container anyway).
+
+Token-loss window: a lease held by the killed run expires after 15 s. If the tool had already
+refreshed a rotating token at the provider, that new token died with the exec dir; the bucket
+still holds the old one, which the provider now rejects. The next run fails auth, and
+`app status` reports `expired` (or `needs_login`) until the account is configured again.
+Non-rotating apps lose nothing. The same holds when apl exits 4 after its provider rotated.
 
 ## Retention
 
@@ -137,8 +207,18 @@ health check can rotate a token:
 - any other non-zero, or an account that was never configured → `needs_login`;
 - no health check in the catalog, or the tool is not on PATH → `unknown`, with a `reason`.
 
-`app rm` runs the revoke command in the sandbox, then deletes the account prefix. If the revoke
-fails, nothing is deleted (`refused`, exit 4) unless `--force` is given.
+`app rm` takes the account lease, runs the revoke command in the sandbox, then deletes the account
+prefix. If the revoke fails, nothing is deleted (`refused`, exit 4) unless `--force` is given.
+`user rm` takes every account's lease, then deletes the user key first, then everything else.
+Holding the leases means no write-back lands during the delete; deleting the key first means a
+write-back that starts after it finds the user gone and writes nothing.
+
+Both delete every object version and delete marker under the prefix (S3 ListObjectVersions, then
+DeleteObject with each versionId), so "no object remains" holds on a versioned bucket too. This
+needs `s3:ListBucketVersions` and `s3:DeleteObjectVersion`; without them rm deletes the current
+objects and then fails `refused`, saying older versions may remain. A store with no versions API
+(`NotImplemented`) is treated as having none. A versioned bucket with Object Lock cannot be
+purged by anyone before retention ends; do not use one for credentials.
 
 ## Login browser seam (next step, not built)
 
@@ -154,40 +234,66 @@ or `error`:
 ```
 
 A per-app adapter turns the tool's output into `link` events. For example, gh prints a one-time
-code and a URL. The browser (xbrowser) consumes the `link` events, and carry writes back on success.
-Tests will use a fake OAuth provider with device flow and loopback/PKCE, and fake CLIs.
+code and a URL; apl prints its sign-in URL on stderr (a `--json` form is planned). The browser
+(xbrowser) consumes the `link` events, and carry writes back on success. Tests will use a fake
+OAuth provider with device flow and loopback/PKCE (xbrowser's suite has one to reuse), and fake
+CLIs.
+
+When carry drives xbrowser itself, it follows xbrowser's JSON contract (v1):
+
+- `xbrowser run --json` prints event lines `started`, `browser_open`, `link {url, expires_at}`,
+  `request_blocked`, `browser_closed`, `error`, then exactly one terminal line: `done`, or
+  `closed {reason, code, signal}`. Exit codes: 0, the child's own code, 124 timeout, 125 internal
+  or max-sessions, 126/127, 128+n.
+- carry passes `--allow-domains` with the app's login domains (a catalog field to add) and
+  `--max-sessions` per container.
+- xbrowser exits when its parent dies (`PR_SET_PDEATHSIG` plus a getppid poll). carry spawns it
+  from the dedicated per-run thread described under exec step 4, so a long, idle login survives
+  and killing carry ends the browser (test t17 checks both with a fake tool that sets the same
+  death signal).
 
 ## Bundle tools (design only)
 
-The login browser engine is a 165 MB tarball (340 MB unpacked). The tool store (ADR 0006) holds
-single binaries. The proposal:
+Implementation deferred; this is the design against the engine's bundle format. The login
+browser engine ships as a deterministic gzip tarball (`chrome` at the root, `licenses/`) plus
+`manifest.json` (version, platform, sha256 of the tarball, of `chrome` and of every file). Its
+reference consumer keeps a content-addressed cache and re-verifies on reuse. The tool store
+(ADR 0006) holds single binaries. The proposal:
 
-- `carry tool publish xbrowser@1.0 --bundle ./xbrowser.tar.zst --entry bin/xbrowser --platform linux/amd64`.
-- `ToolBuild` gains `kind: "bundle"`, `entry`, `unpacked_size` and `files` (path → sha256, mode),
-  all inside the signed `tool.json`. The new fields are skipped when empty, so metadata signed
-  before them still verifies (same trick as `seq`).
+- `carry tool publish xbrowser@1.0 --bundle ./engine.tar.gz --manifest ./manifest.json --entry chrome --platform linux/amd64`.
+  Publish checks the tarball against the manifest before uploading anything.
+- `ToolBuild` gains `kind: "bundle"`, `entry`, `unpacked_size`, the tarball sha256 and `files`
+  (path → sha256, mode), copied from the engine manifest into the signed `tool.json`. carry signs
+  it with its own Ed25519 publisher key (ADR 0006); no minisign. The new fields are skipped when
+  empty, so metadata signed before them still verifies (same trick as `seq`).
 - Upload uses the existing chunked, multipart, bounded-memory blob path (1 MiB AEAD chunks,
   8 MiB parts). The 165 MB archive never sits in memory.
-- On first use, the launcher stream-verifies the archive sha256, then unpacks to
-  `<cache>/tools/<name>/<ver>/<platform>.tmp` on disk, not tmpfs. Unpacking refuses absolute
-  paths, `..`, links leaving the tree, and device files. Every file is checked against the signed
-  `files` list, the directory is renamed into place atomically, and the launcher execs `entry`.
-  A later run verifies only the marker file and the entry hash.
-- It needs a tar reader (the `tar` crate). zstd is already a dependency.
+- On first use, the launcher stream-verifies the tarball sha256, then unpacks to a
+  content-addressed cache, `<cache>/bundles/<tarball sha256>.tmp`, on disk, not tmpfs. Unpacking
+  refuses absolute paths, `..`, links leaving the tree, device files, and any file not in the
+  signed list. Every file is checked against its sha256, the directory is renamed into place
+  atomically, and the launcher execs `entry`.
+- On reuse it re-verifies every file's sha256 and mode against the signed list before exec, as
+  the engine's own consumer does (a 340 MB hash costs about a second); a mismatch wipes the cache
+  entry and unpacks again. `carry tool rm` removes the cache entry and leaves nothing.
+- Tests to add with the implementation: a small fake bundle; a tampered tarball, a tampered
+  manifest and a tampered cached file are all refused; reuse re-verifies; removal leaves nothing.
+- It needs a tar reader (the `tar` crate) and gzip (`flate2`).
 
 ## Open questions
 
-- **Escrow.** User keys are wrapped only with the master key the caller supplies, so the repo's
-  escrow keys do not cover them. Options: wrap with every master key the caller holds, or wrap with
-  the repo data key, which escrow already covers.
-- **Bucket versioning.** On a versioned bucket, deletes leave noncurrent versions behind. "No
-  object remains" then needs a lifecycle rule or version deletes, which `object_store` does not
-  expose.
-- **`user rm` / `app rm` racing an `exec`.** A write-back that lands after the purge leaves
-  orphan manifests and blobs (after `user rm`, nobody can decrypt them). Both rm commands retry
-  the listing 3 times. A tombstone, or taking the account lease during rm, would close this.
+Decided and built in the second round: escrow covers user keys, rm deletes every version, rm
+holds the account leases, stale exec dirs are swept, the catalog was checked against the real
+CLIs. Still open:
+
+- **Escrow keys have no CLI.** ADR 0004 allows several wrapped master keys in the repo `config`,
+  but no command adds one; today an escrow key is added by hand. Users created before the escrow
+  seal need a `user rekey` (not built) to gain one.
 - **Tool resolution.** `exec` resolves the tool on PATH; it is not yet wired to the signed tool
   store (ADR 0006).
 - **Long runs.** A long `exec` of a rotating app holds the account lease for its whole run.
-- **apl.** apl's entry is unverified: its `XDG_DATA_HOME` may hold large data that is not
-  credentials, so it needs an ignore list from apl's owner.
+- **apl.** The entry follows apl's stateless-mode contract and is tested against a fake apl. The
+  installed apl build predates that mode, so the entry is unverified against a real binary, and
+  its `XDG_DATA_HOME` may hold large non-credential data that needs an ignore list.
+- **Still deferred:** the signed catalog override, the device-flow / PKCE fake provider, wiring
+  exec to the signed tool store, and the bundle kind.

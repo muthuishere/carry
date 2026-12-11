@@ -168,6 +168,23 @@ impl DataKey {
             .map_err(|_| CarryError::Invalid("bad data key length".into()))?;
         Ok(Self::from_raw(arr))
     }
+    /// Seal another data key under this one (repo key -> user key), bound to `bind`.
+    pub fn seal_key(&self, other: &DataKey, bind: &str) -> String {
+        B64.encode(seal_raw(&self.cipher(), &other.key, &escrow_aad(bind)))
+    }
+    /// Open a key sealed by `seal_key` for the same `bind`.
+    pub fn open_key(&self, sealed: &str, bind: &str) -> Result<DataKey> {
+        let raw = B64
+            .decode(sealed)
+            .map_err(|_| CarryError::Invalid("sealed key not base64".into()))?;
+        let pt = open_raw(&self.cipher(), &raw, &escrow_aad(bind)).map_err(|_| {
+            CarryError::BadKey("repository key does not open this key record".into())
+        })?;
+        let arr: [u8; 32] = pt
+            .try_into()
+            .map_err(|_| CarryError::Invalid("bad data key length".into()))?;
+        Ok(Self::from_raw(arr))
+    }
     /// Unwrap with whichever record matches `mk`.
     pub fn unwrap_any(ws: &[WrappedKey], mk: &MasterKey) -> Result<Self> {
         match ws.iter().find(|w| w.kid == mk.key_id()) {
@@ -180,6 +197,12 @@ impl DataKey {
     fn cipher(&self) -> XChaCha20Poly1305 {
         XChaCha20Poly1305::new((&self.key).into())
     }
+}
+
+fn escrow_aad(bind: &str) -> Vec<u8> {
+    let mut a = b"carry escrowed data key v1\0".to_vec();
+    a.extend_from_slice(bind.as_bytes());
+    a
 }
 
 fn bound_aad(bind: &str) -> Vec<u8> {

@@ -53,6 +53,17 @@ pub struct Store {
     inner: Arc<dyn ObjectStore>,
     prefix: String,
     bucket: String,
+    /// Raw S3 access for what object_store cannot do (object versions). None for
+    /// non-S3 stores (tests with InMemory).
+    raw: Option<Arc<RawS3>>,
+}
+
+/// Signs plain S3 requests with the same credentials object_store uses.
+struct RawS3 {
+    base: String, // path-style: <endpoint>/<bucket>
+    region: String,
+    creds: object_store::aws::AwsCredentialProvider,
+    http: reqwest::Client,
 }
 
 impl std::fmt::Debug for Store {
@@ -137,13 +148,27 @@ impl Store {
         if let Some(s) = &cfg.secret_key {
             b = b.with_secret_access_key(s);
         }
+        use object_store::aws::AmazonS3ConfigKey as K;
+        let region = b
+            .get_config_value(&K::Region)
+            .unwrap_or_else(|| "us-east-1".into());
+        let endpoint = b
+            .get_config_value(&K::Endpoint)
+            .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
         let s3: AmazonS3 = b
             .build()
             .map_err(|e| CarryError::Usage(format!("bad store settings: {e}")))?;
+        let raw = RawS3 {
+            base: format!("{}/{}", endpoint.trim_end_matches('/'), cfg.bucket),
+            region,
+            creds: s3.credentials().clone(),
+            http: reqwest::Client::new(),
+        };
         Ok(Store {
             inner: Arc::new(s3),
             prefix: cfg.prefix.trim_matches('/').to_string(),
             bucket: cfg.bucket.clone(),
+            raw: Some(Arc::new(raw)),
         })
     }
 
@@ -158,6 +183,7 @@ impl Store {
             inner,
             prefix: prefix.trim_matches('/').to_string(),
             bucket: "custom".into(),
+            raw: None,
         }
     }
 
@@ -178,7 +204,62 @@ impl Store {
             inner: self.inner.clone(),
             prefix,
             bucket: self.bucket.clone(),
+            raw: self.raw.clone(),
         }
+    }
+
+    /// Delete every object version and delete marker under this store's prefix
+    /// (ListObjectVersions + DeleteObject?versionId). On an unversioned bucket this finds
+    /// nothing once the current objects are gone. Returns None for non-S3 stores.
+    pub async fn purge_versions(&self) -> Result<Option<usize>> {
+        let Some(raw) = &self.raw else {
+            return Ok(None);
+        };
+        let prefix = if self.prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", self.prefix)
+        };
+        let mut n = 0;
+        // Deleting while paging moves the markers; restart from the top until empty.
+        for _ in 0..1000 {
+            let body = raw
+                .send(
+                    reqwest::Method::GET,
+                    &format!("{}?prefix={}&versions=", raw.base, enc(&prefix)),
+                )
+                .await;
+            let body = match body {
+                // a store without the versions API keeps no old versions to delete
+                Err(e) if n == 0 && e.to_string().contains("NotImplemented") => return Ok(None),
+                other => other,
+            }
+            .map_err(|e| match e {
+                CarryError::Refused(m) => CarryError::Refused(format!(
+                    "cannot list object versions ({m}); current objects are deleted, \
+                         older versions may remain on a versioned bucket"
+                )),
+                other => other,
+            })?;
+            let found = parse_versions(&body);
+            if found.is_empty() {
+                return Ok(Some(n));
+            }
+            for (key, vid) in found {
+                if !key.starts_with(&prefix) {
+                    continue; // never outside our prefix
+                }
+                raw.send(
+                    reqwest::Method::DELETE,
+                    &format!("{}/{}?versionId={}", raw.base, enc_path(&key), enc(&vid)),
+                )
+                .await?;
+                n += 1;
+            }
+        }
+        Err(CarryError::Conflict(
+            "object versions keep appearing (a concurrent writer?)".into(),
+        ))
     }
 
     fn path(&self, key: &str) -> Path {
@@ -367,6 +448,88 @@ impl Store {
         out.sort();
         Ok(out)
     }
+}
+
+impl RawS3 {
+    async fn send(&self, method: reqwest::Method, url: &str) -> Result<String> {
+        let cred = self.creds.get_credential().await.map_err(map_err)?;
+        let mut req = self
+            .http
+            .request(method, url)
+            .build()
+            .map_err(|e| CarryError::Internal(anyhow::anyhow!("raw S3 request: {e}")))?;
+        object_store::aws::AwsAuthorizer::new(&cred, "s3", &self.region).authorize(&mut req, None);
+        let resp = self
+            .http
+            .execute(req)
+            .await
+            .map_err(|e| classify(format!("raw S3 request: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            Ok(text)
+        } else {
+            let code = xml_tag(&text, "Code").unwrap_or_default();
+            let code = if code.is_empty() && status.as_u16() == 501 {
+                "NotImplemented".to_string()
+            } else {
+                code
+            };
+            Err(classify(format!("S3 {} {code}", status.as_u16())))
+        }
+    }
+}
+
+fn xml_tag(s: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let a = s.find(&open)? + open.len();
+    let b = s[a..].find(&close)? + a;
+    Some(
+        s[a..b]
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// (key, versionId) of every <Version> and <DeleteMarker> in a ListVersionsResult page.
+fn parse_versions(xml: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for tag in ["Version", "DeleteMarker"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let mut rest = xml;
+        while let Some(i) = rest.find(&open) {
+            let after = &rest[i + open.len()..];
+            let Some(j) = after.find(&close) else { break };
+            let item = &after[..j];
+            if let (Some(k), Some(v)) = (xml_tag(item, "Key"), xml_tag(item, "VersionId")) {
+                out.push((k, v));
+            }
+            rest = &after[j + close.len()..];
+        }
+    }
+    out
+}
+
+fn enc(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                o.push(b as char)
+            }
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
+}
+
+fn enc_path(key: &str) -> String {
+    key.split('/').map(enc).collect::<Vec<_>>().join("/")
 }
 
 #[cfg(test)]
