@@ -58,8 +58,9 @@ jobs:
           CARRY_TEST_EXEC_BASE: /dev/shm
         # every per-user test must really run here: a skip fails the job
         run: |
+          set -o pipefail
           cargo test --locked -- --nocapture 2>&1 | tee test.log
-          if grep -n skipping test.log; then echo "a test skipped"; exit 1; fi
+          if grep -n '^skipping:' test.log; then echo "a test skipped"; exit 1; fi
 
   image:
     runs-on: ubuntu-latest
