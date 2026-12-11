@@ -67,7 +67,8 @@ included" and "deleting the state destroys the key" by construction. One state p
   with the user id as associated data. It needs no escrow private key.
 - The escrow private key alone (`CARRY_ESCROW_KEY` / `CARRY_ESCROW_KEY_FILE`, no `CARRY_KEY`) opens
   a user, read-only: carry refuses writes without a master key, which includes `exec` and
-  `app status`. So escrow access can list a user's accounts but not run or export them yet. Master keys never open seals, so
+  `app status`. So escrow access can list a user's accounts but not run or export them yet.
+  Master keys never open seals, so
   a second master key wrapped in the repo config opens the repo but not users created under
   another master key. A read-only profile is a command restriction, not a key boundary: a profile
   holding the creator's master key still opens that user's data.
@@ -96,14 +97,28 @@ Compiled into the binary (`src/catalog.rs`). For each app it records:
 - the revoke command, where a server-side revoke exists;
 - whether the provider rotates refresh tokens.
 
-| app | config env | rotates | revoke |
-|---|---|---|---|
-| gh | `GH_CONFIG_DIR` | no | none (a PAT cannot be revoked by the CLI) |
-| aws | `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE` | no | none |
-| az | `AZURE_CONFIG_DIR` (token cache encryption pinned off) | yes | none |
-| gcloud | `CLOUDSDK_CONFIG` | no | `gcloud auth revoke --all` |
-| kubectl | `KUBECONFIG` | yes (OIDC) | none |
-| apl | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APL_STATELESS=1`, stored `APL_MASTER_KEY` | yes | `apl logout <account> --yes` |
+| app | config env | rotates | revoke | login domains (`--login`) |
+|---|---|---|---|---|
+| gh | `GH_CONFIG_DIR` | no | none (a PAT cannot be revoked by the CLI) | `github.com`, `*.github.com`, `*.githubassets.com`, `*.githubusercontent.com`: **unverified** |
+| aws | `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE` | no | none | `*.awsapps.com`, `*.amazonaws.com`, `*.signin.aws`, `*.awsstatic.com`: **unverified** |
+| az | `AZURE_CONFIG_DIR` (token cache encryption pinned off) | yes | none | `microsoft.com`, `*.microsoft.com`, `*.microsoftonline.com`, `login.live.com`, `*.msauth.net`, `*.msftauth.net`: **unverified** |
+| gcloud | `CLOUDSDK_CONFIG` | no | `gcloud auth revoke --all` | `accounts.google.com`, `*.gstatic.com`, `*.googleusercontent.com`: **unverified** |
+| kubectl | `KUBECONFIG` | yes (OIDC) | none | none (no browser login) |
+| apl | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APL_STATELESS=1`, stored `APL_MASTER_KEY` | yes | `apl logout <account> --yes` | `accounts.google.com`, `login.microsoftonline.com`: **unverified** |
+
+**Unverified** means no real login has been run through carry with that list; it is a best guess
+at the hosts each sign-in page loads, and stays marked until one has.
+
+- **gcloud** logs in with plain `gcloud auth login`, which uses a localhost redirect (gcloud's
+  local server on port 8085 or the next free one), so no code is pasted back. It takes that path
+  only when it thinks it can open a browser: on Linux, one of `DISPLAY`, `WAYLAND_DISPLAY` or
+  `MIR_SOCKET` must be set, else it silently switches to the paste-the-code flow. The catalog's
+  `login_env` sets `MIR_SOCKET` (read by nothing else) for the login command only, through
+  `env`, so the login browser itself never sees it. Found by reading gcloud 571's source
+  (`check_browser.py`, `api_lib/auth/util.py`); no login was run.
+- **apl** needs `APL_MASTER_KEY` before it starts, so `--login` on an account without it is
+  `usage`: store it first with `app configure <id> apl[@account] --stdin` and `{"env": {...}}`,
+  then log in (a re-login keeps the stored env).
 
 Two per-app rules beyond paths:
 
@@ -370,10 +385,9 @@ timeout, escrow to X25519 recipients, the login seam, network-blocked probes. St
   store (ADR 0006).
 - **Status and revoke under the run timeout.** `app status` and rm's revoke run the tool with
   the app's run timeout (the catalog's, else 30 min); they have no flag for it yet.
-- **Login coverage.** gh, aws and az have login domains. aws needs an SSO profile already in the
-  account; gcloud's `--no-launch-browser` flow wants a code pasted back on stdin, which carry does
-  not drive yet; kubectl and apl have no login domains in the catalog. The aws and az lists are
-  best effort, unverified against a real login.
+- **Login coverage.** gh, aws, az, gcloud and apl have login domains, all unverified until a
+  real login runs through carry. aws needs an SSO profile already in the account; apl needs its
+  master key stored first; kubectl has no browser login.
 - **Dial-outs under exec.** az's version check and gcloud's GCE probe (see the network-blocked
   check) also run under `carry exec`; the catalog does not turn them off yet.
 - **apl.** The entry follows apl's stateless-mode contract and is tested against a fake apl. The

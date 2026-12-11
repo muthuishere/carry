@@ -64,6 +64,9 @@ pub struct App {
     /// Hosts the login browser may load during `app configure --login` (`*.name` = its
     /// subdomains). Empty: the app has no browser login in carry.
     pub login_domains: &'static [&'static str],
+    /// Env set for the login command only (through `env`, so the login browser itself never
+    /// sees it).
+    pub login_env: &'static [(&'static str, &'static str)],
     pub configure: Configure,
 }
 
@@ -107,6 +110,7 @@ pub const APPS: &[App] = &[
             "*.githubassets.com",
             "*.githubusercontent.com",
         ],
+        login_env: &[],
         configure: Configure::GhToken,
     },
     App {
@@ -141,6 +145,7 @@ pub const APPS: &[App] = &[
             "*.signin.aws",
             "*.awsstatic.com",
         ],
+        login_env: &[],
         configure: Configure::AwsKeys,
     },
     App {
@@ -188,6 +193,7 @@ pub const APPS: &[App] = &[
             "*.msauth.net",
             "*.msftauth.net",
         ],
+        login_env: &[],
         configure: Configure::Files,
     },
     App {
@@ -207,7 +213,7 @@ pub const APPS: &[App] = &[
             "gcloud/gce",
             "gcloud/config_sentinel",
         ],
-        login: Some(&["auth", "login", "--no-launch-browser"]),
+        login: Some(&["auth", "login"]),
         health: Some(Health {
             args: &["auth", "print-access-token"],
             expired_markers: &["invalid_grant", "expired", "reauthentication"],
@@ -217,9 +223,16 @@ pub const APPS: &[App] = &[
         no_write_back_exit_codes: &[],
         required_env: &[],
         run_timeout_secs: None,
-        // gcloud --no-launch-browser wants the code pasted back on stdin, which carry does not
-        // drive yet: no browser login until it does
-        login_domains: &[],
+        // Plain `gcloud auth login` signs in with a localhost redirect (no code to paste) when it
+        // thinks it can open a browser. On Linux that needs DISPLAY, WAYLAND_DISPLAY or
+        // MIR_SOCKET to be set; otherwise it silently switches to the paste-the-code flow.
+        // MIR_SOCKET is read by nothing else, so it is the one set, for the login command only.
+        login_domains: &[
+            "accounts.google.com",
+            "*.gstatic.com",
+            "*.googleusercontent.com",
+        ],
+        login_env: &[("MIR_SOCKET", "carry-login")],
         configure: Configure::Files,
     },
     App {
@@ -241,6 +254,7 @@ pub const APPS: &[App] = &[
         required_env: &[],
         run_timeout_secs: None,
         login_domains: &[],
+        login_env: &[],
         configure: Configure::RawFile("kube/config"),
     },
     App {
@@ -265,7 +279,8 @@ pub const APPS: &[App] = &[
         no_write_back_exit_codes: &[4],
         required_env: &["APL_MASTER_KEY"],
         run_timeout_secs: None,
-        login_domains: &[],
+        login_domains: &["accounts.google.com", "login.microsoftonline.com"],
+        login_env: &[],
         configure: Configure::Files,
     },
 ];
@@ -323,6 +338,39 @@ mod tests {
             }
         }
         assert_eq!(names(), vec!["gh", "aws", "az", "gcloud", "kubectl", "apl"]);
+    }
+
+    #[test]
+    fn login_entries() {
+        for a in APPS {
+            if !a.login_domains.is_empty() {
+                assert!(
+                    a.login.is_some(),
+                    "{}: login domains without a login",
+                    a.name
+                );
+            }
+            for d in a.login_domains {
+                let host = d.strip_prefix("*.").unwrap_or(d);
+                assert!(
+                    !host.contains('*') && !host.contains('/') && host.contains('.'),
+                    "{d}"
+                );
+            }
+        }
+        let g = get("gcloud").unwrap();
+        assert_eq!(
+            g.login,
+            Some(&["auth", "login"][..]),
+            "the paste-the-code flow is not driven"
+        );
+        assert_eq!(g.login_env, &[("MIR_SOCKET", "carry-login")]);
+        let apl = get("apl").unwrap();
+        assert_eq!(
+            apl.login_domains,
+            &["accounts.google.com", "login.microsoftonline.com"]
+        );
+        assert!(get("kubectl").unwrap().login_domains.is_empty());
     }
 
     #[test]

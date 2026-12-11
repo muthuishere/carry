@@ -1098,6 +1098,16 @@ pub async fn configure_login(
         Some((_, _, m)) => m.env,
         None => BTreeMap::new(),
     };
+    if let Some(k) = app
+        .required_env
+        .iter()
+        .find(|k| !stored_env.contains_key(**k))
+    {
+        return Err(CarryError::Usage(format!(
+            "{} needs {k}: store it first with 'app configure {id} {spec} --stdin' ({{\"env\": {{...}}}}), then log in",
+            app.name
+        )));
+    }
     let dir = ExecDir::new()?;
     for p in app.paths {
         let path = dir.cfg().join(p.rel);
@@ -1123,8 +1133,12 @@ pub async fn configure_login(
         "--max-sessions".into(),
         max_sessions,
         "--".into(),
-        app.tool.into(),
     ];
+    if !app.login_env.is_empty() {
+        args.push("env".into());
+        args.extend(app.login_env.iter().map(|(k, v)| format!("{k}={v}")));
+    }
+    args.push(app.tool.into());
     args.extend(login.iter().map(|x| x.replace("{account}", &acct_name)));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut end = LoginEnd::default();

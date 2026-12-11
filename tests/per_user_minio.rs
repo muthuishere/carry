@@ -180,6 +180,7 @@ storefail)
   new=$(refresh) || exit 2
   printf 'partial-' > "$tok"; echo '{"ok":false,"error":{"code":"store"}}'; exit 4;;
 show) cat "$tok"; exit 0;;
+login) mkdir -p "$XDG_DATA_HOME/apl"; printf 'fake-apl-login-token' > "$tok"; exit 0;;
 env)
   echo "stateless=$APL_STATELESS"; echo "config=$XDG_CONFIG_HOME"; echo "data=$XDG_DATA_HOME"
   [ -n "$APL_MASTER_KEY" ] && echo "master_key=set"; exit 0;;
@@ -195,6 +196,10 @@ case "$1 $2" in
   if [ -f "$here/../revoke-fails" ]; then echo "revoke failed" >&2; exit 1; fi
   exit 0;;
 "auth print-access-token") echo "fake-access-token"; exit 0;;
+"auth login")
+  # like gcloud on Linux: no display variable means no browser, so it asks for a pasted code
+  if [ -z "$DISPLAY$WAYLAND_DISPLAY$MIR_SOCKET" ]; then echo "Enter authorization code:" >&2; exit 1; fi
+  printf 'fake-gcloud-login-credentials' > "$CLOUDSDK_CONFIG/credentials.db"; exit 0;;
 esac
 echo "fake gcloud: unknown command $*" >&2; exit 64
 "#;
@@ -2037,6 +2042,37 @@ fn t20_login_streams_links_and_stores_the_account() {
     );
     // the helper t21/t22 rely on does see a stored account
     assert!(!account_keys(&h, "alice", "gh", "work").is_empty());
+    // gcloud: the login env reaches the login command (through env), so it takes the redirect
+    // flow instead of asking for a pasted code
+    let r = last_envelope(&h.run(
+        &["--json", "app", "configure", "alice", "gcloud", "--login"],
+        None,
+        &[],
+    ));
+    assert_eq!(r["ok"], true, "{r}");
+    let args = std::fs::read_to_string(h.path("xb.args")).unwrap();
+    assert!(
+        args.contains("--\nenv\nMIR_SOCKET=carry-login\ngcloud\nauth\nlogin\n"),
+        "{args}"
+    );
+    assert!(!account_keys(&h, "alice", "gcloud", "default").is_empty());
+    // apl: a first login without its master key stored is refused before anything runs
+    let (code, ecode) = h.err(&["app", "configure", "alice", "apl", "--login"], None, &[]);
+    assert_eq!((code, ecode.as_str()), (2, "usage"));
+    // ... stored first (env only), the login then runs with it and keeps it
+    h.configure(
+        "alice",
+        "apl",
+        r#"{"env": {"APL_MASTER_KEY": "fake-apl-master-key"}}"#,
+    );
+    let r = last_envelope(&h.run(
+        &["--json", "app", "configure", "alice", "apl", "--login"],
+        None,
+        &[],
+    ));
+    assert_eq!(r["result"]["version"], 2, "{r}");
+    let r = h.exec_json("alice", "apl", &["show"]);
+    assert_eq!(r["stdout"], "fake-apl-login-token", "{r}");
     // no browser login for an app without login domains
     let (code, ecode) = h.err(
         &["app", "configure", "alice", "kubectl", "--login"],
