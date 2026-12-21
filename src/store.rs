@@ -405,8 +405,10 @@ impl Store {
     ///
     /// Hetzner Object Storage hands out quoted etags but refuses a matching quoted
     /// `If-Match`, and honours the same etag without quotes. So a refused quoted etag is
-    /// tried once more unquoted. That never weakens the check: both forms name the same
-    /// version, and a store where the object really changed refuses both.
+    /// tried once more unquoted. Both forms name the same version, so a store that reads
+    /// the bare form refuses it too when the object changed. A store that ignored a bare
+    /// etag would accept a stale write here: `doctor` probes for exactly that (a stale
+    /// etag must be refused) and reports conditional_writes false.
     pub async fn put_if_match(&self, key: &str, bytes: Bytes, etag: &str) -> Result<String> {
         match self.put_matching(key, bytes.clone(), etag).await {
             Err(CarryError::Conflict(m)) => match unquoted(etag) {
