@@ -86,6 +86,12 @@ pub(crate) fn map_err(e: object_store::Error) -> CarryError {
     }
 }
 
+/// `"abc"` -> `abc`; None when there are no quotes to drop (weak etags stay as they are).
+fn unquoted(etag: &str) -> Option<&str> {
+    let bare = etag.strip_prefix('"')?.strip_suffix('"')?;
+    (!bare.is_empty()).then_some(bare)
+}
+
 fn classify(msg: String) -> CarryError {
     let m = msg.to_ascii_lowercase();
     let refused = [
@@ -396,7 +402,22 @@ impl Store {
     }
 
     /// `If-Match: etag`. Returns the new etag; precondition failure -> Conflict.
+    ///
+    /// Hetzner Object Storage hands out quoted etags but refuses a matching quoted
+    /// `If-Match`, and honours the same etag without quotes. So a refused quoted etag is
+    /// tried once more unquoted. That never weakens the check: both forms name the same
+    /// version, and a store where the object really changed refuses both.
     pub async fn put_if_match(&self, key: &str, bytes: Bytes, etag: &str) -> Result<String> {
+        match self.put_matching(key, bytes.clone(), etag).await {
+            Err(CarryError::Conflict(m)) => match unquoted(etag) {
+                Some(bare) => self.put_matching(key, bytes, bare).await,
+                None => Err(CarryError::Conflict(m)),
+            },
+            r => r,
+        }
+    }
+
+    async fn put_matching(&self, key: &str, bytes: Bytes, etag: &str) -> Result<String> {
         let opts = PutOptions {
             mode: PutMode::Update(UpdateVersion {
                 e_tag: Some(etag.to_string()),
@@ -593,6 +614,121 @@ mod tests {
         let c = StoreConfig::from_repo_url("s3://b").unwrap();
         assert_eq!(c.prefix, "");
         assert!(StoreConfig::from_repo_url("http://x").is_err());
+    }
+
+    #[test]
+    fn unquoted_etags() {
+        assert_eq!(unquoted("\"abc\""), Some("abc"));
+        assert_eq!(unquoted("abc"), None);
+        assert_eq!(unquoted("W/\"abc\""), None);
+        assert_eq!(unquoted("\"\""), None);
+        assert_eq!(unquoted("\""), None);
+    }
+
+    /// Hetzner Object Storage as seen on 2026-12-21: etags come back quoted, a quoted
+    /// `If-Match` is always refused, the bare etag is honoured.
+    #[derive(Debug)]
+    struct BareIfMatch(object_store::memory::InMemory);
+
+    impl std::fmt::Display for BareIfMatch {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("BareIfMatch")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for BareIfMatch {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if let PutMode::Update(v) = &opts.mode {
+                if v.e_tag.as_deref().is_some_and(|e| e.starts_with('"')) {
+                    return Err(object_store::Error::Precondition {
+                        path: location.to_string(),
+                        source: "quoted If-Match".into(),
+                    });
+                }
+            }
+            let mut r = self.0.put_opts(location, payload, opts).await?;
+            r.e_tag = r.e_tag.map(|e| format!("\"{e}\""));
+            Ok(r)
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOpts,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let mut r = self.0.get_opts(location, options).await?;
+            r.meta.e_tag = r.meta.e_tag.map(|e| format!("\"{e}\""));
+            Ok(r)
+        }
+        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+            self.0.delete(location).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'_, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.0.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+        async fn copy(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.0.copy(from, to).await
+        }
+        async fn copy_if_not_exists(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.0.copy_if_not_exists(from, to).await
+        }
+    }
+
+    #[tokio::test]
+    async fn if_match_on_a_store_that_refuses_quoted_etags() {
+        let s = Store::from_object_store(
+            Arc::new(BareIfMatch(object_store::memory::InMemory::new())),
+            "p",
+        );
+        assert!(s
+            .put_if_absent("k", Bytes::from_static(b"1"))
+            .await
+            .unwrap());
+        let (_, e1) = s.get_with_etag("k").await.unwrap().unwrap();
+        assert!(e1.starts_with('"'));
+        let e2 = s
+            .put_if_match("k", Bytes::from_static(b"2"), &e1)
+            .await
+            .unwrap();
+        assert_ne!(e1, e2);
+        // A stale etag is still a conflict, and writes nothing.
+        assert!(matches!(
+            s.put_if_match("k", Bytes::from_static(b"3"), &e1).await,
+            Err(CarryError::Conflict(_))
+        ));
+        let mut v = Vec::new();
+        s.get_to("k", &mut v).await.unwrap();
+        assert_eq!(v, b"2");
     }
 
     #[test]
