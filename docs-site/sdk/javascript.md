@@ -5,9 +5,11 @@ Package `@muthuishere/carry` in [`sdk/js`](https://github.com/muthuishere/carry/
 ## Install
 
 ```sh
-git clone https://github.com/muthuishere/carry
-npm install ./carry/sdk/js
+curl -fsSLO https://github.com/muthuishere/carry/releases/download/v0.2.1/muthuishere-carry-0.2.1.tgz
+npm install ./muthuishere-carry-0.2.1.tgz
 ```
+
+It is not on the npm registry: every release attaches it as `muthuishere-carry-<version>.tgz` (swap the version in the URL). npm 12 refuses a remote tarball URL by default, hence the download; `npm install --allow-remote=all <url>` also works.
 
 ## Example
 
