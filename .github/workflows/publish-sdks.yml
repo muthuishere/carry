@@ -3,7 +3,7 @@ name: publish-sdks
 # Publishes the CLI crate and every SDK on a v* tag. Each registry job runs only when its
 # credential is configured, and skips cleanly when that version is already published.
 #   crates.io  -> secret CARGO_REGISTRY_TOKEN
-#   npm        -> trusted publishing (OIDC), version taken from the tag; see the npm job
+#   npm        -> not the registry: the SDK tarball is attached to the GitHub release (GITHUB_TOKEN)
 #   PyPI       -> trusted publishing (OIDC); enable with repo variable PYPI_TRUSTED=true
 #   NuGet      -> secret NUGET_API_KEY
 #   Maven      -> secrets CENTRAL_USERNAME, CENTRAL_PASSWORD, GPG_PRIVATE_KEY (+ optional GPG_PASSPHRASE)
@@ -32,30 +32,29 @@ jobs:
           cargo publish --locked
 
   npm:
+    # The JS SDK is not on the npm registry: each release carries it as a tarball asset,
+    # uploaded with this workflow's own GITHUB_TOKEN (no npm account or token). Install with
+    #   npm install https://github.com/muthuishere/carry/releases/download/vX.Y.Z/muthuishere-carry-X.Y.Z.tgz
     runs-on: ubuntu-latest
-    # Trusted publishing (OIDC), no stored token. One-time setup on npmjs.com, package
-    # @muthuishere/carry > Settings > Trusted publishing: GitHub Actions, repo
-    # muthuishere/carry, workflow publish-sdks.yml, environment npm.
-    environment: npm
     permissions:
-      id-token: write
-      contents: read
+      contents: write
     defaults: { run: { working-directory: sdk/js } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 24, registry-url: "https://registry.npmjs.org" }
-      - name: npm >= 11.5 (trusted publishing)
-        run: npm install -g npm@latest && npm --version
+        with: { node-version: 24 }
       - run: npm test
-      - name: Publish at the tag version
+      - name: Attach the SDK tarball to the release
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           v="${GITHUB_REF_NAME#v}"
           npm version "$v" --no-git-tag-version --allow-same-version
-          if npm view "@muthuishere/carry@$v" version >/dev/null 2>&1; then
-            echo "already published"; exit 0; fi
-          npm publish --access public --provenance
+          f=$(npm pack --silent)
+          # release.yml creates the release from the same tag; wait for it (up to 15 min)
+          for i in $(seq 90); do gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && break; sleep 10; done
+          gh release upload "$GITHUB_REF_NAME" "$f" --clobber
 
   pypi:
     runs-on: ubuntu-latest

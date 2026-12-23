@@ -6,8 +6,11 @@ A thin wrapper that runs the `carry` binary with `--json` and raises typed error
 installed (constructor option, then `CARRY_BIN`, then `carry` on `PATH`).
 
 ```sh
-npm install @muthuishere/carry
+curl -fsSLO https://github.com/muthuishere/carry/releases/download/v0.2.1/muthuishere-carry-0.2.1.tgz
+npm install ./muthuishere-carry-0.2.1.tgz
 ```
+
+It is not on the npm registry: every release attaches it as `muthuishere-carry-<version>.tgz` (swap the version in the URL). npm 12 refuses a remote tarball URL by default, hence the download; `npm install --allow-remote=all <url>` also works.
 
 ```js
 import { Carry, ConflictError } from "@muthuishere/carry";
